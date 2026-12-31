@@ -4,6 +4,8 @@ All notable changes to `ebus-mqtt-client` are recorded here. Format follows [Kee
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
 ### Added
 
 - `wait_until_drained(timeout=5.0)` on `MqttClient`, and an `async` companion on `AsyncioMqttDriver`, returning True once what was published before the call has gone out: the hold is empty, every QoS 1 or 2 message paho was holding has been acknowledged, and paho has no bytes left to write ([#29](https://github.com/electrification-bus/ebus-mqtt-client/issues/29)). Until now the only way to wait was `publish_and_flush()` on one last message, which waits on that message alone, so a caller landing a whole retained tree had to convert a guess about queue depth into a guess about time.
