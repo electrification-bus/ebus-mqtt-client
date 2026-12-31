@@ -975,8 +975,10 @@ def test_in_blocking_mode_a_worker_threads_publish_is_written_by_paho(broker):
         caller.join(5.0)
     assert got == {f"t/blocking/{i}": str(i) for i in range(5)}
     assert wrote_on, "loop_write was never called, so this proves nothing"
-    # Not the name of paho's thread, which differs between majors (2.x names it
-    # paho-mqtt-client-<id>, 1.6.1 leaves the default Thread-N), but the two
-    # threads that must never have written: the publisher and the parked caller.
+    # The two threads that must never write, rather than the name of the one
+    # that should: paho names its thread differently across majors (2.x
+    # paho-mqtt-client-<id>, 1.6.1 the default Thread-N), and stop()'s own
+    # helper legitimately writes the DISCONNECT after paho's loop has exited
+    # and cleared _thread. That helper holds no wrapper lock (_shutdown_mqttc),
+    # so it cannot invert against _pending_lock the way a publish would.
     assert wrote_on.isdisjoint({"worker", "starter"}), wrote_on
-    assert len(wrote_on) == 1, wrote_on

@@ -594,7 +594,15 @@ class MqttClient:
             self._stopped = False
 
     def _shutdown_mqttc(self):
-        """Best-effort disconnect + loop_stop; runs in a bounded helper thread."""
+        """Best-effort disconnect + loop_stop; runs in a bounded helper thread.
+
+        Takes no wrapper lock, and must not start: paho's loop has usually
+        exited by the time ``disconnect()`` runs here, so paho writes the
+        DISCONNECT inline on this thread, and a failed write runs
+        ``on_disconnect`` here too. Holding _pending_lock across that would
+        recreate the lock-order inversion that running paho's loop off the
+        calling thread removed from :meth:`publish`.
+        """
         with contextlib.suppress(Exception):
             self.mqttc.disconnect()
         try:

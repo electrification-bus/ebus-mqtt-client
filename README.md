@@ -82,6 +82,23 @@ client.publish_and_flush(
 client.stop(timeout=2.0)
 ```
 
+Retracting a whole retained tree is the other case, and a per-message flush is the wrong tool for it: `publish_and_flush` waits on one message, so a caller clearing hundreds of topics would be guessing at how long the rest take. Publish them, then drain to a deadline:
+
+```python
+for topic in tree:                       # e.g. a few hundred retained clears
+    client.publish(topic, "", qos=1, retain=True)
+
+# True once everything published before this call has been acknowledged.
+# False (never raising) if the deadline passes, the link is down, or it drops;
+# what was still outstanding is logged as reason=mqttDrainIncomplete.
+if not client.wait_until_drained(timeout=10.0):
+    ...  # decide whether to go anyway
+
+client.stop(timeout=2.0)
+```
+
+`wait_until_drained` is a barrier, not a queue gauge: it waits for the messages outstanding when it was called, by message id, so a client that keeps publishing still finishes rather than chasing a queue length that never reaches zero. `True` does not mean the queue is empty now. QoS 0 is covered only as far as paho's socket, since paho records a QoS 0 publish nowhere else; only QoS 1 and 2 carry an acknowledgement. Pass `timeout=0` to ask without waiting.
+
 `publish()` also returns paho's `MQTTMessageInfo` (or `None` if there is no client), so you can wait for a single message yourself: `client.publish(topic, data).wait_for_publish(1.0)`.
 
 ### Publishing before the connection is up
@@ -96,7 +113,7 @@ The hold is flushed on connect, before subscription recovery and before your `on
 
 paho is kept out of this because of what it does with a QoS 1 or 2 publish it refuses: it stores the message and, on CONNACK, replays its whole queue in one burst that ignores `max_inflight_messages` and lands after `on_connect`, so an older value can overwrite the one `on_connect` just published. At QoS 2 the burst can also exceed mosquitto's limit on a client's unacknowledged incoming QoS 2 messages (`max_inflight_messages`, default 20), and for an MQTT 3.1.1 client mosquitto acknowledges the excess and discards it, so retained state ended on whichever value survived ([#20](https://github.com/electrification-bus/ebus-mqtt-client/issues/20)).
 
-paho keeps, and would replay in the same way, the QoS 1 and 2 messages it accepted on a live link and had not finished delivering when the link dropped, and any QoS 1 or 2 publish it refused in the moment between the drop and `on_disconnect`. On the next connect without a session, the wrapper takes these back from paho and puts them in front of the hold, under the rules above: a retained value yields to a newer one held for its topic, events keep their order ahead of newer ones, and a non-retained QoS 0 message is dropped. They are then flushed with the hold ([#21](https://github.com/electrification-bus/ebus-mqtt-client/issues/21)). What paho kept from before `stop()` is dropped instead. When the broker reports a session present, paho resumes its queue as the session requires. The wrapper uses paho's `drop_out_messages()` where paho provides it, and otherwise paho's private out-queue (the same in paho 1.6.1 and 2.1.0).
+paho keeps, and would replay in the same way, the QoS 1 and 2 messages it accepted on a live link and had not finished delivering when the link dropped, and any QoS 1 or 2 publish it refused in the moment between the drop and `on_disconnect`. On the next connect without a session, the wrapper takes these back from paho and puts them in front of the hold, under the rules above: a retained value yields to a newer one held for its topic, events keep their order ahead of newer ones, and a non-retained QoS 0 message is dropped. They are then flushed with the hold ([#21](https://github.com/electrification-bus/ebus-mqtt-client/issues/21)). What paho kept from before `stop()` is dropped instead. When the broker reports a session present, paho resumes its queue as the session requires. The wrapper uses paho's `drop_out_messages()` where paho provides it, and otherwise paho's private out-queue, whose layout is the same across the supported paho range and is pinned by a canary test.
 
 A held publish returns an `MQTTMessageInfo` with `rc == MQTT_ERR_NO_CONN`, as paho reports a refused publish; the message is published afresh when the hold is flushed, so that info never completes. The same holds for the info of a message the wrapper takes back from paho. Arguments paho would reject (a non-`str` or wildcard topic, an empty topic under MQTT 3.1.1, a QoS outside 0-2, a payload it cannot encode) raise from `publish()` whether or not the publish is held. Any other publish failure still logs a warning, with the paho result code.
 
@@ -159,9 +176,25 @@ client = MqttClient.from_config(cfg, client_id="my-client")
 client.start()
 ```
 
+### Threads and callbacks
+
+Every callback runs on paho's network loop, never on the thread that called `start()`. That holds in all three modes:
+
+| Mode | Network loop runs on | Your callbacks run on |
+|---|---|---|
+| `start()` | a background thread paho owns | that thread |
+| `start(blocking=True)` | a background thread paho owns; the calling thread parks until `stop()` | that thread |
+| `AsyncioMqttDriver` | your event loop | your event loop |
+
+So a subscription callback, an `on_connect_callback` and a publish from a worker thread are concurrent with each other, and your own state needs its own guarding. The wrapper's hold, flush and subscription bookkeeping are already safe under that.
+
+Two consequences worth knowing. `stop()` releases `start(blocking=True)`, so call it from another thread or a signal handler; calling it from inside a callback works but costs the whole `stop` timeout and logs `reason=mqttStopTimeout`, because the shutdown waits on the thread running the callback. And `wait_until_drained` and `publish_and_flush` cannot succeed from inside a callback, though they are safe there: the acknowledgement they wait for arrives on the very loop they are blocking, so they spend their timeout and return `False`. (`publish_and_flush` from an `on_disconnect_callback` is the exception that returns `False` immediately, by design, rather than waiting.) In driver mode use `await driver.wait_until_drained(...)`, which keeps the wait off the loop.
+
+Before 0.10.0, `start(blocking=True)` ran paho's loop on the calling thread and delivered callbacks there; see the changelog.
+
 ### Loop-native driving (asyncio)
 
-By default `start()` runs paho's network loop on a background thread. If your program already owns an asyncio event loop (for example a Home Assistant integration), you can drive the same client on that loop with no extra thread, via the optional `AsyncioMqttDriver`:
+`start()` runs paho's network loop on a background thread, in both its modes. If your program already owns an asyncio event loop (for example a Home Assistant integration), you can drive the same client on that loop with no extra thread, via the optional `AsyncioMqttDriver`:
 
 ```python
 import asyncio
