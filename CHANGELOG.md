@@ -4,6 +4,14 @@ All notable changes to `ebus-mqtt-client` are recorded here. Format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `publish_and_flush()` logs `reason=mqttPublishFlushUnconfirmed` with the topic and QoS when it returns `False` because the message was not confirmed within `timeout` ([#29](https://github.com/electrification-bus/ebus-mqtt-client/issues/29)). This was the one of its five `False` paths that produced no record at all, and it is the ordinary outcome of flushing a large retained tree under a short bound: paho's `wait_for_publish()` returns rather than raises, and `is_published()` is still false. Under paho 2.x it is also the only arm a plain timeout takes, because that version re-checks the result code after the wait and raises on a failure set while waiting; the existing `reason=mqttPublishFlushTimeout` on the exception arm therefore reports a failed publish there, not an expiry, and keeps its name so that consumers parsing it are not broken.
+
+### Changed
+
+- Records from `client.py` now carry the logger name `ebus_mqtt_client.client` instead of going to the root logger, matching `asyncio_driver.py`. A consumer can re-level or filter the whole package through `logging.getLogger("ebus_mqtt_client")`, or either module on its own. Levels and `reason=` codes are unchanged.
+
 ## [0.8.0] - 2026-10-09
 
 ### Changed
