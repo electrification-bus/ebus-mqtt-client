@@ -130,3 +130,39 @@ def test_what_paho_stored_can_be_taken_back_into_the_hold(qos):
     assert c.mqttc._out_messages == {}
     assert list(c._pending.values()) == [("t/state", b"ready", qos, True)]
     assert info.rc == mqtt.MQTT_ERR_NO_CONN
+
+
+def test_real_paho_out_queue_keys_are_what_the_drain_reads():
+    """wait_until_drained reads paho's own queue of unacknowledged QoS 1 and 2
+    messages by message id. Pin that the private layout it reads is the one
+    paho actually keeps, against whichever major is installed."""
+    c = _make()
+    _pretend_connected(c)
+    infos = [c.publish(f"t/{qos}", "v", qos=qos, retain=True) for qos in (1, 2)]
+    out, mutex = c._paho_out_queue()
+    assert isinstance(out, dict) and mutex is not None
+    assert set(out) == {i.mid for i in infos}
+
+
+def test_real_paho_contributes_nothing_to_the_drain_at_qos0():
+    """The other half of the QoS 0 canary: nothing to acknowledge, so a drain
+    can only ever speak for paho's byte queue there."""
+    c = _make()
+    _pretend_connected(c)
+    c.publish("t/state", "ready", qos=0, retain=True)
+    out, _ = c._paho_out_queue()
+    assert out == {}
+
+
+def test_the_drain_never_reaches_for_pahos_want_write():
+    """paho 1.6.1's want_write() pops the head of the out-packet deque and
+    pushes it back with no lock, so calling it off the network thread can
+    reorder the stream. The pin admits 1.6.1, so the byte queue is read by
+    length instead."""
+    import inspect
+
+    import ebus_mqtt_client.client as mod
+
+    # The dotted call form, so this module may still name the method in the
+    # comment that explains why it is avoided.
+    assert ".want_write(" not in inspect.getsource(mod)

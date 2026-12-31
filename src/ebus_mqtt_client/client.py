@@ -4,6 +4,7 @@ import os
 import ssl
 import tempfile
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -31,6 +32,17 @@ AUTH_TYPE_USER_PASS = "USER_PASS"
 # Sized to cover a whole device tree, which is the realistic worst case, while
 # still being a bound: a client that never connects must not grow forever.
 PENDING_LIMIT = 512
+
+# How often wait_until_drained re-reads what is still outstanding. paho offers no
+# drained notification to wait on, so the wait polls, backing off from the first
+# interval to the second.
+DRAIN_POLL_MIN = 0.005
+DRAIN_POLL_MAX = 0.05
+# How long one poll waits for paho's out-queue mutex before treating the reading
+# as inconclusive and trying again. paho holds that mutex across its CONNACK
+# replay, including the socket writes, and across a consumer's on_publish, so an
+# unbounded wait for it could outlast the caller's own deadline inside here.
+DRAIN_PEEK_TIMEOUT = 0.05
 
 
 def _validate_publish(topic: Any, data: Any, qos: Any, v5: bool) -> None:
@@ -191,6 +203,13 @@ class MqttClient:
         # cleared on disconnect. Distinct from paho's is_connected(), which turns
         # true at CONNACK, before the flush.
         self._link_ready = False
+        # Bumped whenever the flush marks the link ready. wait_until_drained
+        # carries it, so an acknowledgement is never confused with the same
+        # message being sent again on a later link: a reconnect reuses neither
+        # the message ids it was waiting on nor the hold entries the next flush
+        # reclaims, so both halves of its predicate would otherwise read clean
+        # while nothing had landed.
+        self._link_epoch = 0
         # Lock order, never reversed: _pending_lock, then _hold_lock.
         # _pending_lock serialises every publish that reaches paho against the
         # flush. _hold_lock guards the hold and _link_ready and is never held
@@ -768,6 +787,7 @@ class MqttClient:
                 held, self._pending = self._pending, OrderedDict()
                 self._pending_extra = 0
                 self._link_ready = True
+                self._link_epoch += 1
             if not held:
                 return
             unsent: list[tuple[str, Any, int, bool]] = []
@@ -869,6 +889,174 @@ class MqttClient:
                 f"reason=mqttPublishFlushTimeout,client={self.client_id},topic={topic},err={e}"
             )
             return False
+
+    def wait_until_drained(self, timeout: float = 5.0) -> bool:
+        """Wait, bounded, until what was published before this call has gone out.
+
+        Returns True once nothing outstanding at the moment of the call is left:
+        the hold is empty, every QoS 1 or 2 message paho was holding has been
+        acknowledged (PUBACK at QoS 1, PUBCOMP at QoS 2), and paho has no bytes
+        left to write. Returns False if that has not happened within ``timeout``
+        seconds, if there is no client, if the link is not up (as
+        :meth:`publish_and_flush` reports it), if the link drops or is
+        re-established while waiting, or if this paho does not expose what it
+        still holds. What was still outstanding is logged.
+
+        A barrier, not a queue gauge. What another thread publishes after the
+        call is not waited for: the wait is for the messages that existed at
+        entry, by message id, so a client that keeps publishing still finishes
+        rather than chasing a queue length that never reaches zero. True
+        therefore does not mean the queue is empty now.
+
+        QoS 0 is covered only as far as paho's socket. paho never records a
+        QoS 0 publish among the messages it holds, so the most that can be said
+        of one is that paho has no bytes left to write, which puts it in the
+        kernel and not at the broker. Only QoS 1 and 2 carry an acknowledgement.
+
+        For the moment before a deliberate disconnect: publish the last of a
+        retained tree, drain, then :meth:`stop`. To land one specific message,
+        use :meth:`publish_and_flush` instead.
+
+        Call it from the publishing thread, never from ``on_connect_callback``,
+        ``on_disconnect_callback`` or a subscription callback: those run on
+        paho's network thread, which is the thread that delivers the
+        acknowledgements being waited for, so a wait there can only time out. In
+        asyncio mode use :meth:`AsyncioMqttDriver.wait_until_drained`, which
+        keeps the blocking wait off the event loop for the same reason.
+
+        ``timeout=0`` evaluates once and returns, for a caller that wants to ask
+        rather than wait.
+        """
+        if not hasattr(self, "mqttc"):
+            _LOGGER.error(f"reason=mqttDrainNoClient,client={self.client_id}")
+            return False
+        deadline = time.monotonic() + max(timeout, 0.0)
+        snapshot = self._drain_snapshot(deadline)
+        if isinstance(snapshot, str):
+            _LOGGER.warning(f"reason={snapshot},client={self.client_id}")
+            return False
+        epoch, mids = snapshot
+        interval = DRAIN_POLL_MIN
+        while True:
+            residue = self._drain_residue(epoch, mids)
+            if residue is None:
+                _LOGGER.warning(f"reason=mqttDrainLinkLost,client={self.client_id}")
+                return False
+            held, unacked, unwritten = residue
+            if not held and not unacked and not unwritten:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # A one-shot probe reporting "not drained" is an answer, not a
+                # problem, so it does not warn.
+                _LOGGER.log(
+                    logging.DEBUG if timeout <= 0 else logging.WARNING,
+                    f"reason=mqttDrainIncomplete,client={self.client_id},held={held},"
+                    f"unacked={unacked},unwritten={unwritten},timeout={timeout}",
+                )
+                return False
+            time.sleep(min(interval, remaining))
+            interval = min(interval * 2, DRAIN_POLL_MAX)
+
+    def _drain_snapshot(self, deadline: float) -> "tuple[int, frozenset[int]] | str":
+        """The link generation and the message ids paho holds, taken once any
+        flush in progress has finished. On failure, the ``reason=`` code naming
+        which way it failed, so the several ways stay distinguishable.
+
+        Takes _pending_lock, bounded by ``deadline``: the flush holds it for its
+        whole run (see :meth:`_flush_pending`), so waiting here is waiting for
+        the hold to reach paho, which the drain has to wait for anyway, while a
+        flush stuck in a socket write must not overrun the caller's bound.
+        _pending_lock then paho's out-queue mutex is the order
+        :meth:`_take_paho_leftovers` already requires of its caller.
+        """
+        if not self._pending_lock.acquire(timeout=max(deadline - time.monotonic(), 0.0)):
+            return "mqttDrainFlushBusy"
+        try:
+            with self._hold_lock:
+                if self._stopped:
+                    return "mqttDrainStopped"
+                if not self._link_ready:
+                    return "mqttDrainNotConnected"
+                epoch = self._link_epoch
+            if not self.mqttc.is_connected():
+                return "mqttDrainNotConnected"
+            out, mutex = self._paho_out_queue()
+            if out is None or mutex is None:
+                # Without the out-queue nothing here can tell an acknowledged
+                # QoS 1 or 2 message from one still waiting, and answering from
+                # the hold alone would report "drained" on evidence that does
+                # not support it.
+                return "mqttDrainUnobservable"
+            peek = min(DRAIN_PEEK_TIMEOUT, max(deadline - time.monotonic(), 0.0))
+            if not mutex.acquire(timeout=peek):
+                return "mqttDrainFlushBusy"
+            try:
+                return epoch, frozenset(out)
+            finally:
+                mutex.release()
+        finally:
+            self._pending_lock.release()
+
+    def _drain_residue(self, epoch: int, mids: "frozenset[int]") -> "tuple[int, int, int] | None":
+        """What is left of a snapshot: entries in the hold, snapshot message ids
+        paho still holds, and packets paho has not written.
+
+        None when the link went away or was re-established, which means the
+        snapshot's messages are not landing on the connection it was taken from.
+        Takes no wrapper lock across a call into paho, and never holds
+        _hold_lock and paho's mutex at once: paho holds that mutex across a
+        consumer's ``on_publish``, so anything held across acquiring it orders
+        itself after arbitrary application code.
+        """
+        with self._hold_lock:
+            if self._stopped or not self._link_ready or self._link_epoch != epoch:
+                return None
+            held = len(self._pending)
+        if not self.mqttc.is_connected():
+            return None
+        out, mutex = self._paho_out_queue()
+        if out is None or mutex is None:
+            return None
+        if not mutex.acquire(timeout=DRAIN_PEEK_TIMEOUT):
+            # paho is inside its CONNACK replay or a consumer's on_publish.
+            # Count the snapshot as outstanding and look again next time, rather
+            # than waiting here behind code this library does not control.
+            return held, len(mids), self._paho_unwritten()
+        try:
+            unacked = sum(1 for mid in mids if mid in out)
+        finally:
+            mutex.release()
+        return held, unacked, self._paho_unwritten()
+
+    def _paho_out_queue(self) -> "tuple[dict[int, Any] | None, Any]":
+        """paho's QoS 1 and 2 messages awaiting acknowledgement, and the mutex
+        guarding them, or ``(None, None)`` where this paho does not expose them.
+
+        Never ``drop_out_messages()``, which :meth:`_take_paho_leftovers`
+        prefers: that method is destructive, so an observer must not call it.
+        The private names are the same in 1.6.1 and 2.1.0.
+        """
+        out = getattr(self.mqttc, "_out_messages", None)
+        mutex = getattr(self.mqttc, "_out_message_mutex", None)
+        if not isinstance(out, dict) or mutex is None:
+            return None, None
+        return out, mutex
+
+    def _paho_unwritten(self) -> int:
+        """How many packets paho has serialised and not yet written, 0 where
+        this paho does not expose them.
+
+        ``len`` on the deque, never ``want_write()``: in paho 1.6.1 that method
+        pops the head and pushes it back with no lock, so calling it off the
+        network thread can reorder the stream. The count is not per message or
+        per QoS, so an unrelated SUBSCRIBE or PINGREQ also keeps a drain open;
+        it waits longer, never shorter.
+        """
+        try:
+            return len(self.mqttc._out_packet)
+        except (AttributeError, TypeError):
+            return 0
 
     def subscribe(self, sub: str, param: Any, qos: int = 1, *, with_retain: bool = False):
         """Subscribe to the topic filter ``sub``.

@@ -208,6 +208,18 @@ class AsyncioMqttDriver:
                 _LOGGER.debug("reason=asyncioMqttReconnectFailed,retry=1")
                 delay = min(delay * 2, 30.0)
 
+    async def wait_until_drained(self, timeout: float = 5.0) -> bool:
+        """:meth:`MqttClient.wait_until_drained`, off the event loop.
+
+        The wait blocks until the acknowledgements arrive, and in driver mode
+        this loop is what reads them from the socket, so running it inline would
+        stall the very deliveries it waits for. It goes to the executor the
+        driver already uses for paho's other blocking calls.
+        """
+        return await self._loop.run_in_executor(
+            self._executor, self._client.wait_until_drained, timeout
+        )
+
     async def stop(self) -> None:
         """Cancel loop tasks and tear the connection down. Safe to call twice.
 

@@ -6,6 +6,14 @@ All notable changes to `ebus-mqtt-client` are recorded here. Format follows [Kee
 
 ### Added
 
+- `wait_until_drained(timeout=5.0)` on `MqttClient`, and an `async` companion on `AsyncioMqttDriver`, returning True once what was published before the call has gone out: the hold is empty, every QoS 1 or 2 message paho was holding has been acknowledged, and paho has no bytes left to write ([#29](https://github.com/electrification-bus/ebus-mqtt-client/issues/29)). Until now the only way to wait was `publish_and_flush()` on one last message, which waits on that message alone, so a caller landing a whole retained tree had to convert a guess about queue depth into a guess about time.
+
+  It is a barrier, not a queue gauge. The wait is for the messages outstanding at entry, by message id, so a client that keeps publishing still finishes rather than chasing a queue length that never reaches zero; True does not mean the queue is empty now. A read-only depth accessor was considered and rejected: `_flush_pending` empties the hold in one assignment and only then sends its entries one at a time, so any accessor not holding the publish lock can report nothing outstanding while a whole tree is unsent, and under the traffic a device generates at shutdown a depth may never be observed at zero.
+
+  Returns False, with what was outstanding logged as `reason=mqttDrainIncomplete`, if the deadline passes; and at once if there is no client, the link is not up, the link drops or is re-established during the wait, or this paho does not expose what it still holds. "Cannot see" is never reported as drained. QoS 0 is covered only as far as paho's socket, because paho records a QoS 0 publish nowhere else, so for those the most that can be said is that the bytes are in the kernel rather than at the broker.
+
+  Call it from the publishing thread, never from a paho callback: those run on paho's network thread, which is the thread that delivers the acknowledgements being waited for. In asyncio mode use the driver's companion, which keeps the blocking wait off the event loop that reads them.
+
 - `publish_and_flush()` logs `reason=mqttPublishFlushUnconfirmed` with the topic and QoS when it returns `False` because the message was not confirmed within `timeout` ([#29](https://github.com/electrification-bus/ebus-mqtt-client/issues/29)). This was the one of its five `False` paths that produced no record at all, and it is the ordinary outcome of flushing a large retained tree under a short bound: paho's `wait_for_publish()` returns rather than raises, and `is_published()` is still false. Under paho 2.x it is also the only arm a plain timeout takes, because that version re-checks the result code after the wait and raises on a failure set while waiting; the existing `reason=mqttPublishFlushTimeout` on the exception arm therefore reports a failed publish there, not an expiry, and keeps its name so that consumers parsing it are not broken.
 
 ### Changed

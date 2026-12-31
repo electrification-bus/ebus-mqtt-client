@@ -16,7 +16,8 @@ than left to the `publish()` default.
 
 import logging
 import threading
-from collections import OrderedDict
+import time
+from collections import OrderedDict, deque
 from types import SimpleNamespace
 
 import paho.mqtt.client as mqtt
@@ -58,6 +59,10 @@ class FakePaho:
         # the drop (socket closed) and before on_disconnect reaches the wrapper.
         self.refuse_sends = False
         self.subscribed: list[tuple[str, int]] = []
+        # paho's deque of serialised packets not yet written to the socket.
+        # wait_until_drained reads its length; a QoS 0 publish passes through
+        # here and through nothing else.
+        self._out_packet: deque[object] = deque()
 
     @property
     def queued(self):
@@ -114,6 +119,13 @@ class FakePaho:
         self._out_messages[self._mid] = SimpleNamespace(
             topic=topic, payload=data, qos=qos, retain=retain, info=info
         )
+
+    def ack(self, mid=None):
+        """What `_handle_pubackcomp` does: drop the message paho was holding."""
+        if mid is None:
+            self._out_messages.clear()
+        else:
+            self._out_messages.pop(mid, None)
 
     def drain_queue(self):
         """What `_handle_connack` does once `on_connect` has returned."""
@@ -777,3 +789,165 @@ class TestPahosLeftoversAreReclaimed:
         fake.connected = True
         client._on_connect(fake, None, {"session present": 0}, 0)
         assert len(fake._out_messages) == 1
+
+
+class TestWaitUntilDrained:
+    """The barrier that replaces a caller's guess at how long a tree takes.
+
+    It answers about what was outstanding when it was called, by message id, so
+    a client that keeps publishing still finishes; a poll for a queue length of
+    zero would not. True means the hold is empty, every QoS 1 or 2 message paho
+    held at entry has been acknowledged, and paho has no bytes left to write.
+    """
+
+    def test_drained_when_nothing_is_outstanding(self, client):
+        connect(client)
+        assert client.wait_until_drained(timeout=0.2) is True
+
+    def test_not_connected_returns_false_at_once(self, client, caplog):
+        with caplog.at_level(logging.WARNING):
+            assert client.wait_until_drained(timeout=5.0) is False
+        assert [r for r in caplog.records if "mqttDrainNotConnected" in r.getMessage()]
+
+    def test_no_client_returns_false(self, client):
+        connect(client)
+        del client.mqttc
+        assert client.wait_until_drained(timeout=0.2) is False
+
+    def test_after_stop_returns_false_at_once(self, client, caplog):
+        connect(client)
+        client.stop(timeout=0.2)
+        with caplog.at_level(logging.WARNING):
+            assert client.wait_until_drained(timeout=5.0) is False
+        assert [r for r in caplog.records if "mqttDrainStopped" in r.getMessage()]
+
+    def test_an_unacked_message_times_out_and_reports_the_residue(self, client, caplog):
+        connect(client)
+        client._fake.unacked = True
+        client.publish("a/state", "v", qos=1, retain=True)
+        with caplog.at_level(logging.WARNING):
+            assert client.wait_until_drained(timeout=0.2) is False
+        incomplete = [r for r in caplog.records if "mqttDrainIncomplete" in r.getMessage()]
+        assert len(incomplete) == 1
+        assert "unacked=1" in incomplete[0].getMessage()
+
+    def test_returns_as_soon_as_the_ack_arrives(self, client):
+        connect(client)
+        client._fake.unacked = True
+        client.publish("a/state", "v", qos=2, retain=True)
+        acker = threading.Timer(0.05, client._fake.ack)
+        acker.start()
+        try:
+            assert client.wait_until_drained(timeout=5.0) is True
+        finally:
+            acker.cancel()
+
+    def test_a_publish_made_after_the_call_does_not_extend_the_wait(self, client):
+        """The barrier property: it waits for what existed at entry, so a device
+        still publishing on a tick does not keep it open."""
+        connect(client)
+        fake = client._fake
+        fake.unacked = True
+        client.publish("a/state", "first", qos=1, retain=True)
+        first = next(iter(fake._out_messages))
+
+        def ack_the_first_and_publish_another():
+            fake.ack(first)
+            client.publish("a/other", "second", qos=1, retain=True)
+
+        racer = threading.Timer(0.05, ack_the_first_and_publish_another)
+        racer.start()
+        try:
+            assert client.wait_until_drained(timeout=5.0) is True
+        finally:
+            racer.cancel()
+        assert len(fake._out_messages) == 1, "the later publish should still be outstanding"
+
+    def test_a_reconnect_during_the_wait_is_not_mistaken_for_delivery(self, client, caplog):
+        """A reconnect clears paho's queue and empties the hold, so both halves
+        of the predicate read clean while nothing has landed. The link
+        generation is what keeps that from returning True."""
+        connect(client)
+        fake = client._fake
+        fake.unacked = True
+        client.publish("a/state", "v", qos=1, retain=True)
+
+        def reconnect():
+            client._on_disconnect(fake, None, 1)
+            fake._out_messages.clear()
+            connect(client)
+
+        racer = threading.Timer(0.05, reconnect)
+        racer.start()
+        try:
+            with caplog.at_level(logging.WARNING):
+                assert client.wait_until_drained(timeout=5.0) is False
+        finally:
+            racer.cancel()
+        assert [r for r in caplog.records if "mqttDrainLinkLost" in r.getMessage()]
+
+    def test_timeout_zero_is_a_single_evaluation(self, client, caplog):
+        connect(client)
+        client._fake.unacked = True
+        client.publish("a/state", "v", qos=1, retain=True)
+        started = time.monotonic()
+        with caplog.at_level(logging.DEBUG):
+            assert client.wait_until_drained(timeout=0) is False
+        assert time.monotonic() - started < 0.2
+        probe = [r for r in caplog.records if "mqttDrainIncomplete" in r.getMessage()]
+        assert len(probe) == 1
+        assert probe[0].levelno == logging.DEBUG, "a probe's answer is not a warning"
+
+    def test_the_deadline_holds_while_a_flush_owns_the_publish_lock(self, client, caplog):
+        """A flush stuck in a socket write must not overrun the caller's bound."""
+        connect(client)
+        started = time.monotonic()
+        with client._pending_lock, caplog.at_level(logging.WARNING):
+            assert client.wait_until_drained(timeout=0.2) is False
+        elapsed = time.monotonic() - started
+        assert 0.2 <= elapsed < 1.0, elapsed
+        assert [r for r in caplog.records if "mqttDrainFlushBusy" in r.getMessage()]
+
+    @pytest.mark.parametrize("layout", ["no-mutex", "not-a-dict"])
+    def test_a_paho_whose_queue_has_moved_reports_false_not_drained(self, client, caplog, layout):
+        """Cannot see is never reported as drained: without the out-queue
+        nothing here can tell an acknowledged message from a waiting one."""
+        connect(client)
+        if layout == "no-mutex":
+            del client._fake._out_message_mutex
+        else:
+            client._fake._out_messages = list(client._fake._out_messages.values())
+        with caplog.at_level(logging.WARNING):
+            assert client.wait_until_drained(timeout=0.2) is False
+        assert [r for r in caplog.records if "mqttDrainUnobservable" in r.getMessage()]
+
+    def test_bytes_paho_has_not_written_keep_it_open(self, client, caplog):
+        """The QoS 0 half: a QoS 0 publish is recorded nowhere else, so the most
+        that can be said is that paho has no bytes left."""
+        connect(client)
+        client._fake._out_packet.append(object())
+        with caplog.at_level(logging.WARNING):
+            assert client.wait_until_drained(timeout=0.2) is False
+        incomplete = [r for r in caplog.records if "mqttDrainIncomplete" in r.getMessage()]
+        assert len(incomplete) == 1
+        assert "unwritten=1" in incomplete[0].getMessage()
+
+    def test_a_paho_without_a_byte_queue_still_answers(self, client):
+        del client._fake._out_packet
+        connect(client)
+        assert client.wait_until_drained(timeout=0.2) is True
+
+    def test_entries_in_the_hold_keep_it_open(self, client, caplog):
+        """The hold is empty in the steady state of a live link. A retained
+        QoS 0 publish racing a drop is the case that lands there with the link
+        still marked ready: paho reports NO_CONN and keeps nothing, so the
+        wrapper holds it (see publish()). At QoS 1 and 2 paho keeps it instead,
+        and it is counted as unacknowledged rather than held."""
+        connect(client)
+        client._fake.refuse_sends = True
+        client.publish("a/state", "v", qos=0, retain=True)
+        with caplog.at_level(logging.WARNING):
+            assert client.wait_until_drained(timeout=0.2) is False
+        incomplete = [r for r in caplog.records if "mqttDrainIncomplete" in r.getMessage()]
+        assert len(incomplete) == 1
+        assert "held=1" in incomplete[0].getMessage()
