@@ -61,6 +61,28 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _why(proc: "subprocess.Popen[str]", conf: str) -> str:
+    """What mosquitto said, plus the state a refusal to start usually turns on."""
+    with contextlib.suppress(Exception):
+        proc.kill()
+    err = ""
+    with contextlib.suppress(Exception):
+        err = (proc.communicate(timeout=5)[1] or "").strip()
+    readable = os.access(conf, os.R_OK)
+    enforced = ""
+    with contextlib.suppress(Exception):
+        enforced = subprocess.run(
+            ["sh", "-c", f"aa-status 2>/dev/null | grep -F {os.path.basename(MOSQUITTO or '')}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+    return (
+        f"rc={proc.returncode} binary={MOSQUITTO} conf={conf} conf_readable={readable} "
+        f"apparmor={enforced or 'n/a'} stderr={err or '(none)'}"
+    )
+
+
 @contextlib.contextmanager
 def _mosquitto(extra_conf: str = ""):
     """Run mosquitto on a free 127.0.0.1 port for the duration; yield the port."""
@@ -68,18 +90,27 @@ def _mosquitto(extra_conf: str = ""):
     with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
         f.write(f"listener {port} 127.0.0.1\nallow_anonymous true\n{extra_conf}")
         conf = f.name
+    # stderr is kept, not discarded: without it a broker that refuses to start
+    # shows up only as a closed port, which says nothing about why.
     proc = subprocess.Popen(
-        [MOSQUITTO, "-c", conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        [MOSQUITTO, "-c", conf],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
     )
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         with socket.socket() as s:
             if s.connect_ex(("127.0.0.1", port)) == 0:
                 break
+        if proc.poll() is not None:
+            break
         time.sleep(0.05)
     else:
         proc.kill()
-        pytest.fail("mosquitto did not start")
+        pytest.fail(f"mosquitto did not start: {_why(proc, conf)}")
+    if proc.poll() is not None:
+        pytest.fail(f"mosquitto exited at startup: {_why(proc, conf)}")
     try:
         yield port
     finally:
