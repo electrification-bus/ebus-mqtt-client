@@ -965,7 +965,7 @@ def test_in_blocking_mode_a_worker_threads_publish_is_written_by_paho(broker):
             for i in range(5):
                 c.publish(f"t/blocking/{i}", str(i), qos=1, retain=True)
 
-        w = threading.Thread(target=worker, name="worker")
+        w = threading.Thread(target=worker, name="worker", daemon=True)
         w.start()
         w.join(5.0)
         assert c.wait_until_drained(timeout=5.0) is True

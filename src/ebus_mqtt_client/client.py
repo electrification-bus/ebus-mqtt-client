@@ -464,16 +464,27 @@ class MqttClient:
         releases the caller only once paho's loop has actually exited, which is
         noticed within a second.
         """
+        # Read before anything below overwrites it: paho returns INVAL for any
+        # loop that is already running, including this client's own healthy one,
+        # so the two cases are told apart here rather than from paho's return.
+        was_running = self.is_running
         # Cleared first, so a stop() that lands before the loop exists cannot
         # have its release discarded and park the caller for good.
         self._stopped_event.clear()
         self.is_running = True
         self._resume_hold()
-        # MQTT_ERR_INVAL means a loop is already running, which stop() can leave
-        # behind when its bounded shutdown timed out. Compared against INVAL
-        # rather than SUCCESS because paho 1.6.1's loop_start returns None on
-        # success.
+        # Compared against INVAL rather than SUCCESS because paho 1.6.1's
+        # loop_start returns None on success.
         if self.mqttc.loop_start() == mqtt.MQTT_ERR_INVAL:
+            if was_running:
+                # A duplicate start() on a client that is already running. The
+                # loop it wanted is the one already there, so this is a no-op
+                # and must stay one: tearing the hold down here would silently
+                # drop every later publish on a link that is still up.
+                _LOGGER.warning(f"reason=mqttAlreadyStarted,client={self.client_id}")
+                return
+            # A loop with no running client behind it, which stop() leaves when
+            # its bounded shutdown timed out. Nothing here owns it.
             _LOGGER.error(f"reason=mqttLoopAlreadyRunning,client={self.client_id}")
             self.is_running = False
             self._discard_hold()
@@ -611,7 +622,11 @@ class MqttClient:
             _LOGGER.warning(f"reason=mqttLoopStopException,client={self.client_id}", exc_info=True)
 
     def publish(
-        self, topic: str, data: str, qos: int = 1, retain: bool = False
+        self,
+        topic: str,
+        data: str | bytes | bytearray | int | float | None,
+        qos: int = 1,
+        retain: bool = False,
     ) -> mqtt.MQTTMessageInfo | None:
         """Publish a message and return an MQTTMessageInfo (or None if no client).
 
@@ -903,7 +918,7 @@ class MqttClient:
     def publish_and_flush(
         self,
         topic: str,
-        data: str,
+        data: str | bytes | bytearray | int | float | None,
         qos: int = 1,
         retain: bool = False,
         timeout: float = 1.0,

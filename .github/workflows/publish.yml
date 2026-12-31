@@ -17,6 +17,18 @@ jobs:
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.12"
+      # Without a broker every test in tests/test_broker.py skips, so the gate
+      # that guards a release would pass without exercising any of it. Mirrors
+      # the Test workflow, including its AppArmor step.
+      - name: Install mosquitto
+        run: sudo apt-get update && sudo apt-get install -y mosquitto
+      - name: Unconfine mosquitto's AppArmor profile
+        run: |
+          set +e
+          sudo apt-get install -y -qq apparmor-utils >/dev/null 2>&1
+          sudo aa-complain /usr/sbin/mosquitto
+          sudo aa-status 2>/dev/null | grep -i mosquitto
+        continue-on-error: true
       - run: pip install -e ".[dev]"
       - run: pytest tests/ -v
 
