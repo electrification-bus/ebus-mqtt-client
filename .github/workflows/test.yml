@@ -63,9 +63,15 @@ jobs:
           echo "=== in /etc/mosquitto"
           sudo cp "$d/t.conf" /etc/mosquitto/probe.conf
           timeout 5 mosquitto -c /etc/mosquitto/probe.conf -v 2>&1 | head -5; echo "exit=${PIPESTATUS[0]}"
-          echo "=== which syscall fails"
+          echo "=== root-owned config in /tmp, run as runner (ownership rule vs path rule)"
+          sudo chown root:root "$d/t.conf"; ls -l "$d/t.conf"
+          timeout 5 mosquitto -c "$d/t.conf" -v 2>&1 | head -3; echo "exit=${PIPESTATUS[0]}"
+          echo "=== the config open, by syscall"
           sudo apt-get install -y -qq strace >/dev/null 2>&1
-          strace -f -e trace=openat,access,statx timeout 5 mosquitto -c "$d/t.conf" 2>&1 | grep -iE "t.conf|ENOENT|EACCES|EPERM" | head -20
+          sudo chown runner:runner "$d/t.conf"
+          strace -f -e trace=openat timeout 5 mosquitto -c "$d/t.conf" 2>&1 | grep -F "t.conf"
+          echo "=== same for the one that works"
+          strace -f -e trace=openat timeout 5 mosquitto -c /etc/mosquitto/probe.conf 2>&1 | grep -F "probe.conf" | head -3
           echo "=== kernel denials"
           sudo dmesg 2>/dev/null | grep -iE "denied|audit" | tail -10
         continue-on-error: true
