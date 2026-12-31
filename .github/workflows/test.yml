@@ -47,21 +47,27 @@ jobs:
       # the path explains it, so probe the variables one at a time. Never fatal.
       - name: Probe why mosquitto cannot open a config
         run: |
-          set -x
-          id; which mosquitto; ls -l /usr/sbin/mosquitto; mosquitto -h 2>&1 | head -2
-          dpkg -L mosquitto | grep -iE 'apparmor|systemd' || true
-          d=$(mktemp -d); printf 'listener 18830 127.0.0.1\nallow_anonymous true\n' > "$d/t.conf"
-          ls -ld "$d"; ls -l "$d/t.conf"; cat "$d/t.conf"
-          echo "--- as the runner user, mode 600 ---"
-          chmod 600 "$d/t.conf"; timeout 5 mosquitto -c "$d/t.conf" -v; echo "exit=$?"
-          echo "--- as the runner user, mode 644 ---"
-          chmod 644 "$d/t.conf"; timeout 5 mosquitto -c "$d/t.conf" -v; echo "exit=$?"
-          echo "--- under sudo ---"
-          sudo timeout 5 mosquitto -c "$d/t.conf" -v; echo "exit=$?"
-          echo "--- no config file at all ---"
-          timeout 5 mosquitto -p 18831 -v; echo "exit=$?"
-          echo "--- kernel denials ---"
-          sudo dmesg 2>/dev/null | tail -20 || true
+          set +e
+          id; ls -l /usr/sbin/mosquitto; mosquitto -h 2>&1 | head -2
+          d=$(mktemp -d); chmod 755 "$d"
+          printf 'listener 18830 127.0.0.1\nallow_anonymous true\n' > "$d/t.conf"
+          chmod 644 "$d/t.conf"; ls -ld "$d"; ls -l "$d/t.conf"
+          echo "=== 0755 dir, 0644 file, as runner"
+          timeout 5 mosquitto -c "$d/t.conf" -v 2>&1 | head -5; echo "exit=${PIPESTATUS[0]}"
+          echo "=== same, under sudo"
+          sudo timeout 5 mosquitto -c "$d/t.conf" -v 2>&1 | head -5; echo "exit=${PIPESTATUS[0]}"
+          echo "=== as user mosquitto"
+          sudo -u mosquitto timeout 5 mosquitto -c "$d/t.conf" -v 2>&1 | head -5; echo "exit=${PIPESTATUS[0]}"
+          echo "=== no config file at all"
+          timeout 5 mosquitto -p 18831 -v 2>&1 | head -5; echo "exit=${PIPESTATUS[0]}"
+          echo "=== in /etc/mosquitto"
+          sudo cp "$d/t.conf" /etc/mosquitto/probe.conf
+          timeout 5 mosquitto -c /etc/mosquitto/probe.conf -v 2>&1 | head -5; echo "exit=${PIPESTATUS[0]}"
+          echo "=== which syscall fails"
+          sudo apt-get install -y -qq strace >/dev/null 2>&1
+          strace -f -e trace=openat,access,statx timeout 5 mosquitto -c "$d/t.conf" 2>&1 | grep -iE "t.conf|ENOENT|EACCES|EPERM" | head -20
+          echo "=== kernel denials"
+          sudo dmesg 2>/dev/null | grep -iE "denied|audit" | tail -10
         continue-on-error: true
       - run: pip install -e '.[dev]'
       # For the 1.x rows, downgrade paho from the 2.x that .[dev] resolved so the
