@@ -41,18 +41,27 @@ jobs:
       # tests/test_broker.py runs against a real broker and skips without one.
       - name: Install mosquitto
         run: sudo apt-get update && sudo apt-get install -y mosquitto
-      # The fixture starts its own broker from a config under /tmp. On this
-      # image the broker exits 3 with "Unable to open config file" while that
-      # file is readable to the test process, which points at confinement
-      # rather than permissions. This step reports whether an AppArmor profile
-      # is installed and puts it in complain mode if so. A no-op where there is
-      # none, and never fatal.
-      - name: Report and unconfine mosquitto's AppArmor profile
+      # The fixture starts its own broker and the broker exits 3 with "Unable to
+      # open config file" for a file the test process can read, under both the
+      # system temp directory and the workspace. Neither an AppArmor profile nor
+      # the path explains it, so probe the variables one at a time. Never fatal.
+      - name: Probe why mosquitto cannot open a config
         run: |
-          dpkg -L mosquitto | grep -i apparmor || echo "package ships no apparmor profile"
-          sudo aa-status 2>/dev/null | grep -i mosquitto || echo "aa-status: no mosquitto entry"
-          sudo aa-complain /usr/sbin/mosquitto 2>&1 || echo "aa-complain unavailable"
-          sudo aa-status 2>/dev/null | grep -i mosquitto || true
+          set -x
+          id; which mosquitto; ls -l /usr/sbin/mosquitto; mosquitto -h 2>&1 | head -2
+          dpkg -L mosquitto | grep -iE 'apparmor|systemd' || true
+          d=$(mktemp -d); printf 'listener 18830 127.0.0.1\nallow_anonymous true\n' > "$d/t.conf"
+          ls -ld "$d"; ls -l "$d/t.conf"; cat "$d/t.conf"
+          echo "--- as the runner user, mode 600 ---"
+          chmod 600 "$d/t.conf"; timeout 5 mosquitto -c "$d/t.conf" -v; echo "exit=$?"
+          echo "--- as the runner user, mode 644 ---"
+          chmod 644 "$d/t.conf"; timeout 5 mosquitto -c "$d/t.conf" -v; echo "exit=$?"
+          echo "--- under sudo ---"
+          sudo timeout 5 mosquitto -c "$d/t.conf" -v; echo "exit=$?"
+          echo "--- no config file at all ---"
+          timeout 5 mosquitto -p 18831 -v; echo "exit=$?"
+          echo "--- kernel denials ---"
+          sudo dmesg 2>/dev/null | tail -20 || true
         continue-on-error: true
       - run: pip install -e '.[dev]'
       # For the 1.x rows, downgrade paho from the 2.x that .[dev] resolved so the
