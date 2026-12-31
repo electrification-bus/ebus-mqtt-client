@@ -11,7 +11,7 @@ Standalone MQTT client wrapper around [paho-mqtt](https://pypi.org/project/paho-
 ## Features
 
 - TLS support (secure with CA verification, insecure, or plaintext)
-- Resilient connect: construction never blocks or raises on a down broker (`connect_async`); the connection is established and retried on the network loop started by `start()`
+- Resilient connect: construction never blocks or raises on a down broker (`connect_async`); the connection is established and retried on the network loop started by `start()`, in both blocking and non-blocking mode
 - Publishes issued while the link is down are held rather than handed to paho (retained at any QoS: newest value per topic; non-retained QoS 1 and 2: in order; non-retained QoS 0: dropped), bounded, and flushed on connect before `on_connect_callback`
 - Automatic reconnection with configurable backoff
 - Subscription recovery on reconnect

@@ -25,6 +25,15 @@ def mock_paho(monkeypatch):
     return {"cls": mock_client_cls, "instance": mock_instance}
 
 
+def _wait_for(cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
 class TestDefaults:
     def test_default_host(self):
         assert MQTT_DEFAULT_HOST == "127.0.0.1"
@@ -632,6 +641,102 @@ class TestStartStop:
         client.start(blocking=False)
         assert client.is_running is True
         mock_paho["instance"].loop_start.assert_called_once()
+
+    def test_blocking_mode_runs_pahos_loop_on_pahos_own_thread(self, mock_paho):
+        """The whole point of the 0.10.0 change: blocking mode starts the same
+        background loop thread mode does and parks the caller, rather than
+        running paho's loop inline. loop_forever is never called from here."""
+        client = MqttClient(client_id="test", endpoint="localhost", port=1883)
+        caller = threading.Thread(target=lambda: client.start(blocking=True), daemon=True)
+        caller.start()
+        try:
+            assert _wait_for(lambda: mock_paho["instance"].loop_start.called)
+        finally:
+            client.stop(timeout=0.5)
+            caller.join(5.0)
+        assert not caller.is_alive(), "start(blocking=True) never released"
+        mock_paho["instance"].loop_forever.assert_not_called()
+
+    def test_blocking_mode_is_released_by_stop(self, mock_paho):
+        client = MqttClient(client_id="test", endpoint="localhost", port=1883)
+        caller = threading.Thread(target=lambda: client.start(blocking=True), daemon=True)
+        caller.start()
+        assert _wait_for(lambda: client.is_running)
+        client.stop(timeout=0.5)
+        caller.join(5.0)
+        assert not caller.is_alive()
+        assert client.is_running is False
+
+    def test_a_stop_landing_before_the_park_is_not_lost(self, mock_paho):
+        """stop() can arrive while start() is still setting up. The release must
+        not be swallowed: the caller must never park on an event whose set()
+        already happened. Interleaved deterministically by stopping from inside
+        _resume_hold, which start() calls before the park."""
+        client = MqttClient(client_id="test", endpoint="localhost", port=1883)
+        real_resume = client._resume_hold
+
+        def resume_then_stop():
+            real_resume()
+            client.stop(timeout=0.2)
+
+        with patch.object(client, "_resume_hold", side_effect=resume_then_stop):
+            caller = threading.Thread(target=lambda: client.start(blocking=True), daemon=True)
+            caller.start()
+            caller.join(5.0)
+        assert not caller.is_alive(), "start(blocking=True) parked after a stop()"
+
+    def test_blocking_mode_returns_when_pahos_loop_ends_on_its_own(self, mock_paho, caplog):
+        """A consumer calling mqttc.disconnect() directly ends paho's loop
+        without stop(). paho 2.x clears _thread then; 1.6.1 leaves a Thread that
+        is no longer alive, so liveness rather than identity is what is read."""
+        instance = mock_paho["instance"]
+        instance._thread = MagicMock()
+        instance._thread.is_alive.return_value = True
+        client = MqttClient(client_id="test", endpoint="localhost", port=1883)
+        caller = threading.Thread(target=lambda: client.start(blocking=True), daemon=True)
+        caller.start()
+        assert _wait_for(lambda: client.is_running)
+        with caplog.at_level("WARNING"):
+            instance._thread.is_alive.return_value = False  # the 1.6.1 shape
+            caller.join(5.0)
+        assert not caller.is_alive(), "a dead loop should release the caller"
+        assert client.is_running is False
+        assert [r for r in caplog.records if "mqttLoopExited" in r.getMessage()]
+
+    def test_a_loop_already_running_does_not_park_the_caller(self, mock_paho, caplog):
+        """stop()'s bounded shutdown can time out and leave paho's thread alive,
+        after which loop_start refuses. Parking forever on that would be worse
+        than the connect failure this release fixed."""
+        mock_paho["instance"].loop_start.return_value = mqtt.MQTT_ERR_INVAL
+        client = MqttClient(client_id="test", endpoint="localhost", port=1883)
+        with caplog.at_level("ERROR"):
+            caller = threading.Thread(target=lambda: client.start(blocking=True), daemon=True)
+            caller.start()
+            caller.join(5.0)
+        assert not caller.is_alive()
+        assert client.is_running is False
+        assert [r for r in caplog.records if "mqttLoopAlreadyRunning" in r.getMessage()]
+
+    def test_a_keyboard_interrupt_while_parked_propagates(self, mock_paho):
+        """Ctrl-C reaches the caller, which is why the park is waited in slices.
+        paho's loop is a daemon thread and survives, so a consumer without a
+        finally: stop() keeps a live reconnecting client until process exit."""
+        client = MqttClient(client_id="test", endpoint="localhost", port=1883)
+        with (
+            patch.object(client._stopped_event, "wait", side_effect=KeyboardInterrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            client.start(blocking=True)
+
+    def test_start_never_calls_loop_forever_in_either_mode(self):
+        """loop_forever on the calling thread is what made a publish from
+        another thread race paho's inline write, and what raised on a down
+        broker. Neither mode may reach for it."""
+        import inspect
+
+        import ebus_mqtt_client.client as mod
+
+        assert "loop_forever" not in inspect.getsource(mod.MqttClient.start)
 
     def test_stop(self, mock_paho):
         client = MqttClient(client_id="test", endpoint="localhost", port=1883)

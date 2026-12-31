@@ -217,6 +217,8 @@ class MqttClient:
         # a paho callback, which paho may run while holding its own locks.
         self._pending_lock = threading.Lock()
         self._hold_lock = threading.Lock()
+        # What start(blocking=True) parks the caller on; set by stop().
+        self._stopped_event = threading.Event()
         # Per-instance so a consumer can tune the bound without subclassing.
         self.pending_limit = PENDING_LIMIT
         if username and password:
@@ -435,12 +437,74 @@ class MqttClient:
         return self.mqttc.is_connected() if hasattr(self, "mqttc") else False
 
     def start(self, blocking=False):
+        """Start the network loop, on a background thread either way.
+
+        ``blocking=False`` returns at once and leaves paho's loop running on its
+        own thread. ``blocking=True`` starts the same thread and then parks the
+        calling thread until :meth:`stop`, for a consumer whose main thread has
+        nothing else to do.
+
+        **Callbacks never run on the calling thread**, in either mode. They run
+        on paho's network thread, so a subscription callback, a connect
+        callback and a publish from a worker thread are concurrent with each
+        other and the consumer's own state needs its own guarding. Blocking mode
+        ran paho's loop on the calling thread before 0.10.0, which delivered
+        callbacks there; see the changelog.
+
+        A broker that is down is retried rather than raised, in both modes: the
+        connection is established on the loop, not here. Watch
+        ``is_connected()`` or an ``on_connect_callback`` for the transition,
+        not this call's return.
+
+        :meth:`stop` is what releases blocking mode, and it must come from
+        another thread or a signal handler. Calling it from a paho callback
+        works but costs the whole ``stop`` timeout and logs
+        ``reason=mqttStopTimeout``, because the shutdown waits on the very
+        thread running the callback. Calling ``mqttc.disconnect()`` directly
+        releases the caller only once paho's loop has actually exited, which is
+        noticed within a second.
+        """
+        # Cleared first, so a stop() that lands before the loop exists cannot
+        # have its release discarded and park the caller for good.
+        self._stopped_event.clear()
         self.is_running = True
         self._resume_hold()
-        if blocking:
-            self.mqttc.loop_forever()
-        else:
-            self.mqttc.loop_start()
+        # MQTT_ERR_INVAL means a loop is already running, which stop() can leave
+        # behind when its bounded shutdown timed out. Compared against INVAL
+        # rather than SUCCESS because paho 1.6.1's loop_start returns None on
+        # success.
+        if self.mqttc.loop_start() == mqtt.MQTT_ERR_INVAL:
+            _LOGGER.error(f"reason=mqttLoopAlreadyRunning,client={self.client_id}")
+            self.is_running = False
+            self._discard_hold()
+            return
+        if not blocking:
+            return
+        # Gated on is_running as well as the event: stop() clears that first, so
+        # a release is never missed even if it lands between the clear above and
+        # the wait. Waited in slices so a signal handler on this thread runs.
+        while self.is_running and not self._stopped_event.wait(0.25):
+            if self.is_running and not self._loop_alive():
+                # paho's loop ended without stop(): a consumer's own
+                # mqttc.disconnect(), or the loop thread dying.
+                _LOGGER.warning(f"reason=mqttLoopExited,client={self.client_id}")
+                self.is_running = False
+                break
+
+    def _loop_alive(self) -> bool:
+        """Whether paho's network loop is still running.
+
+        paho 2.x clears ``_thread`` when ``loop_forever`` returns; 1.6.1 leaves
+        the object in place until ``loop_stop()`` joins it, so there it is the
+        thread's own liveness that says. A paho exposing neither is reported as
+        alive, which leaves :meth:`stop` as the only release, as documented.
+        """
+        thread = getattr(self.mqttc, "_thread", False)
+        if thread is False:
+            return True
+        if thread is None:
+            return False
+        return bool(getattr(thread, "is_alive", lambda: True)())
 
     def asyncio_driver(
         self,
@@ -505,6 +569,9 @@ class MqttClient:
         self.sub_matcher = matcher.MQTTMatcher()
         self.on_connect_callback = None
         self.on_disconnect_callback = None
+        # Last: releases a caller parked in start(blocking=True), once there is
+        # nothing left for it to come back to.
+        self._stopped_event.set()
 
     def _discard_hold(self) -> None:
         """Drop everything held and hold nothing until :meth:`_resume_hold`.

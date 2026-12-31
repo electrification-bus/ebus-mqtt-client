@@ -910,3 +910,73 @@ def test_a_link_cut_mid_drain_returns_well_inside_the_budget():
             assert elapsed < 5.0, elapsed
         finally:
             c.stop()
+
+
+# --- Blocking mode -----------------------------------------------------------
+
+
+def test_blocking_start_against_a_down_broker_retries_rather_than_raising():
+    """The resilient-connect guarantee, in the mode that used to lack it: paho's
+    loop owns the connect, so a broker that is not there is retried and the
+    caller stays parked instead of receiving ConnectionRefusedError."""
+    port = _free_port()  # nothing is listening here
+    c = _client(port)
+    raised: list[str] = []
+
+    def run():
+        try:
+            c.start(blocking=True)
+        except BaseException as e:  # noqa: BLE001 - the point is that nothing escapes
+            raised.append(f"{type(e).__name__}: {e}")
+
+    caller = threading.Thread(target=run, daemon=True)
+    caller.start()
+    try:
+        assert _wait(lambda: c.is_running)
+        time.sleep(0.5)
+        assert raised == [], raised
+        assert caller.is_alive(), "blocking mode should still be parked"
+    finally:
+        c.stop(timeout=1.0)
+        caller.join(5.0)
+    assert not caller.is_alive(), "stop() should have released the caller"
+    assert raised == [], raised
+
+
+def test_in_blocking_mode_a_worker_threads_publish_is_written_by_paho(broker):
+    """What the deadlock needed: paho writes inline on the publishing thread
+    when it has no network thread of its own. Blocking mode now has one, so the
+    inline branch is dead and every write happens on paho's thread."""
+    c = _client(broker)
+    wrote_on: set[str] = set()
+    real = c.mqttc.loop_write
+
+    def spy(*a, **kw):
+        wrote_on.add(threading.current_thread().name)
+        return real(*a, **kw)
+
+    c.mqttc.loop_write = spy
+    caller = threading.Thread(target=lambda: c.start(blocking=True), name="starter", daemon=True)
+    caller.start()
+    try:
+        assert _wait(c.is_connected)
+
+        def worker():
+            for i in range(5):
+                c.publish(f"t/blocking/{i}", str(i), qos=1, retain=True)
+
+        w = threading.Thread(target=worker, name="worker")
+        w.start()
+        w.join(5.0)
+        assert c.wait_until_drained(timeout=5.0) is True
+        got = _retained(broker, "t/blocking/#", settle=1.0)
+    finally:
+        c.stop(timeout=1.0)
+        caller.join(5.0)
+    assert got == {f"t/blocking/{i}": str(i) for i in range(5)}
+    assert wrote_on, "loop_write was never called, so this proves nothing"
+    # Not the name of paho's thread, which differs between majors (2.x names it
+    # paho-mqtt-client-<id>, 1.6.1 leaves the default Thread-N), but the two
+    # threads that must never have written: the publisher and the parked caller.
+    assert wrote_on.isdisjoint({"worker", "starter"}), wrote_on
+    assert len(wrote_on) == 1, wrote_on

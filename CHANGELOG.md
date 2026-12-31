@@ -4,6 +4,19 @@ All notable changes to `ebus-mqtt-client` are recorded here. Format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- **`start(blocking=True)` no longer runs paho's loop on the calling thread, so callbacks in that mode now run on paho's network thread instead.** This is a breaking behavior change and it is silent: no signature changed and nothing raises, so a consumer whose subscription or connect callback mutated unguarded state, or relied on thread affinity for a file descriptor or UI handle, sees it only as a race. Blocking mode now starts the same background loop thread mode does and parks the calling thread until `stop()`. Non-blocking mode and the asyncio driver are unchanged, and were already the only modes the test suite covered.
+- `start(blocking=True)` against a broker that is down no longer raises `ConnectionRefusedError` (or any `OSError`) out of `start()`; it retries, as thread mode always has. A caller that caught that exception to fail fast now blocks instead. Watch `is_connected()` or an `on_connect_callback` for the transition.
+- `start()` gained a docstring, covering both modes, which thread callbacks run on, the retry behavior, and how blocking mode is released.
+- In blocking mode, `stop()` should be called from another thread or a signal handler. From inside a paho callback it still works but costs the whole `stop` timeout and logs `reason=mqttStopTimeout`, because the shutdown waits on the thread running the callback.
+- A `start()` that finds a loop already running (which `stop()` can leave behind when its bounded shutdown times out) now logs `reason=mqttLoopAlreadyRunning` and returns, instead of parking the caller or starting a second loop.
+
+### Fixed
+
+- A publish from a thread other than the loop thread could deadlock against a callback in blocking mode. paho writes a publish inline on the publishing thread when it has no network thread of its own; if that write failed, paho ran `on_disconnect` on that thread, waiting for its callback mutex, while `publish()` held the wrapper's publish lock, and a callback on the loop thread that published then waited for that lock. Blocking mode now has a network thread, so paho's inline-write branch is unreachable and the lock-order inversion cannot form. paho's own comment in `loop_forever` states the mode assumes single-threaded use, which is why this is resolved by not running the loop there rather than by synchronizing around it.
+- Blocking mode now gets paho's wake-up socket pair, which `loop_start()` creates and `loop_forever()` does not, so a publish breaks the network loop out of its select immediately instead of waiting out the poll interval.
+
 ## [0.9.0] - 2026-12-31
 
 ### Added
