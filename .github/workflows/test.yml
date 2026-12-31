@@ -41,6 +41,23 @@ jobs:
       # tests/test_broker.py runs against a real broker and skips without one.
       - name: Install mosquitto
         run: sudo apt-get update && sudo apt-get install -y mosquitto
+      # tests/test_broker.py's fixture starts brokers from generated configs, and
+      # an AppArmor profile on this image confines /usr/sbin/mosquitto to reading
+      # configs under /etc/mosquitto. Established by strace: openat(O_RDONLY) on
+      # a root-owned 0644 config in a 0755 directory returns EACCES, which file
+      # permissions cannot produce, and the identical file under /etc/mosquitto
+      # opens. The profile does not come from the mosquitto package, which ships
+      # none, so it is set to complain mode here rather than edited. Prints what
+      # it found and never fails the job.
+      - name: Unconfine mosquitto's AppArmor profile
+        run: |
+          set +e
+          ls -l /etc/apparmor.d/ | grep -i mosquitto || echo "no mosquitto profile in /etc/apparmor.d"
+          dpkg -S /etc/apparmor.d/usr.sbin.mosquitto 2>&1 | head -1
+          sudo apt-get install -y -qq apparmor-utils >/dev/null 2>&1
+          sudo aa-complain /usr/sbin/mosquitto
+          sudo aa-status 2>/dev/null | grep -i mosquitto
+        continue-on-error: true
       - run: pip install -e '.[dev]'
       # For the 1.x rows, downgrade paho from the 2.x that .[dev] resolved so the
       # suite actually runs against the older major.

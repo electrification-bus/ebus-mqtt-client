@@ -608,6 +608,23 @@ class TestPublishAndFlush:
 
         assert client.publish_and_flush("topic/a", "data", timeout=0.1) is False
 
+    def test_flush_unconfirmed_returns_false_and_logs(self, mock_paho, caplog):
+        """The timeout arm: paho's wait returns rather than raises, and the
+        message is still unpublished. Returns False, and says so."""
+        msg_info = MagicMock(rc=0)
+        msg_info.is_published.return_value = False
+        mock_paho["instance"].is_connected.return_value = True
+        mock_paho["instance"].publish.return_value = msg_info
+        client = MqttClient(client_id="test", endpoint="localhost", port=1883)
+        client._link_ready = True
+
+        with caplog.at_level("WARNING"):
+            assert client.publish_and_flush("topic/a", "data", qos=2, timeout=0.1) is False
+        unconfirmed = [r for r in caplog.records if "mqttPublishFlushUnconfirmed" in r.getMessage()]
+        assert len(unconfirmed) == 1
+        assert "topic=topic/a" in unconfirmed[0].getMessage()
+        assert "qos=2" in unconfirmed[0].getMessage()
+
 
 class TestStartStop:
     def test_start_nonblocking(self, mock_paho):
@@ -804,7 +821,7 @@ class TestWithRetain:
 
         for name in ("sub_callbacks", "_sub_delivery"):
             setattr(client, name, DeliverOnWrite(getattr(client, name)))
-        with patch("ebus_mqtt_client.client.logging.warning") as warn:
+        with patch("ebus_mqtt_client.client._LOGGER.warning") as warn:
             client.subscribe("a/#", new, with_retain=not first_with_retain)
         assert not [c for c in warn.call_args_list if "CallbackException" in c.args[0]]
         assert len(calls) == 2 and calls[-1] == ("three" if new is three_arg else "two")

@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 
     from ebus_mqtt_client.asyncio_driver import AsyncioMqttDriver
 
+_LOGGER = logging.getLogger(__name__)
+
 # Default broker configuration
 MQTT_DEFAULT_HOST = "127.0.0.1"
 MQTT_DEFAULT_PORT = 1883
@@ -136,7 +138,7 @@ class MqttClient:
             else:
                 self.mqttc = mqtt.Client(client_id=self.client_id)
         except Exception:
-            logging.exception("reason=mqttClientInstantiationException")
+            _LOGGER.exception("reason=mqttClientInstantiationException")
 
         # Last Will and Testament
         if lwt:
@@ -204,11 +206,11 @@ class MqttClient:
             if (tls_ca_cert or tls_ca_data) and not tls_insecure:
                 # Verify server certificate against provided CA cert
                 if tls_ca_data:
-                    logging.info("reason=mqttClientTlsSecure,ca_data=provided")
+                    _LOGGER.info("reason=mqttClientTlsSecure,ca_data=provided")
                     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                     context.load_verify_locations(cadata=tls_ca_data)
                 else:
-                    logging.info(f"reason=mqttClientTlsSecure,ca_cert={tls_ca_cert}")
+                    _LOGGER.info(f"reason=mqttClientTlsSecure,ca_cert={tls_ca_cert}")
                     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                     context.load_verify_locations(cafile=tls_ca_cert)
                 self._load_client_cert_chain(
@@ -223,7 +225,7 @@ class MqttClient:
                 self.mqttc.tls_insecure_set(False)
             else:
                 # Insecure mode - skip certificate verification
-                logging.info("reason=mqttClientTlsInsecure")
+                _LOGGER.info("reason=mqttClientTlsInsecure")
                 context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
@@ -249,7 +251,7 @@ class MqttClient:
         try:
             self.mqttc.connect_async(endpoint, port, keepalive=60)
         except Exception:
-            logging.exception(f"reason=mqttClientConnectAsyncException,client={self.client_id}")
+            _LOGGER.exception(f"reason=mqttClientConnectAsyncException,client={self.client_id}")
 
     @staticmethod
     def _load_client_cert_chain(
@@ -271,9 +273,9 @@ class MqttClient:
             return
 
         if client_cert and client_cert_data:
-            logging.warning("reason=mqttClientTlsClientCertConflict,using=data,ignored=path")
+            _LOGGER.warning("reason=mqttClientTlsClientCertConflict,using=data,ignored=path")
         if client_key and client_key_data:
-            logging.warning("reason=mqttClientTlsClientKeyConflict,using=data,ignored=path")
+            _LOGGER.warning("reason=mqttClientTlsClientKeyConflict,using=data,ignored=path")
 
         cert_data = client_cert_data if client_cert_data is not None else None
         key_data = client_key_data if client_key_data is not None else None
@@ -297,12 +299,12 @@ class MqttClient:
                 # is effectively not configured; if the broker requires a client
                 # cert the TLS handshake will fail later. The finally block still
                 # unlinks any key temp file materialised above.
-                logging.warning(
+                _LOGGER.warning(
                     "reason=mqttClientTlsClientKeyWithoutCert,effect=clientCertNotLoaded,mtls=disabled"
                 )
                 return
 
-            logging.info(
+            _LOGGER.info(
                 "reason=mqttClientTlsClientCertLoaded,cert=%s,key=%s",
                 "data" if cert_data is not None else cert_path,
                 "data" if key_data is not None else (key_path or "inline-with-cert"),
@@ -384,7 +386,7 @@ class MqttClient:
             username = auth.get("username")
             password = auth.get("password")
 
-        logging.info(
+        _LOGGER.info(
             f"reason=mqttClientFromConfig,host={endpoint},port={port},useTls={use_tls},clientID={client_id}"
         )
 
@@ -473,7 +475,7 @@ class MqttClient:
             shutdown.start()
             shutdown.join(timeout)
             if shutdown.is_alive():
-                logging.warning(f"reason=mqttStopTimeout,client={self.client_id},timeout={timeout}")
+                _LOGGER.warning(f"reason=mqttStopTimeout,client={self.client_id},timeout={timeout}")
         # Drop anything still held: a stopped client has no connect left to
         # flush it on, and replaying it if the caller starts the client again
         # would resurrect state from before the stop.
@@ -512,7 +514,7 @@ class MqttClient:
         try:
             self.mqttc.loop_stop()
         except Exception:
-            logging.warning(f"reason=mqttLoopStopException,client={self.client_id}", exc_info=True)
+            _LOGGER.warning(f"reason=mqttLoopStopException,client={self.client_id}", exc_info=True)
 
     def publish(
         self, topic: str, data: str, qos: int = 1, retain: bool = False
@@ -567,7 +569,7 @@ class MqttClient:
         back has its info set the same way, and it never completes either.
         """
         if not hasattr(self, "mqttc"):
-            logging.error(f"reason=mqttPublishNoClient,client={self.client_id},topic={topic}")
+            _LOGGER.error(f"reason=mqttPublishNoClient,client={self.client_id},topic={topic}")
             return None
         _validate_publish(topic, data, qos, self._v5)
         # While the link is down, hold without touching paho or _pending_lock.
@@ -589,12 +591,12 @@ class MqttClient:
             # The link dropped and paho noticed before on_disconnect told us. At
             # QoS 1 and 2 paho has stored the message; the next connect reclaims
             # it into the hold (_reclaim_leftovers).
-            logging.debug(
+            _LOGGER.debug(
                 f"reason=mqttPublishNotConnected,client={self.client_id},"
                 f"topic={topic},qos={qos},disposition=queuedByPaho"
             )
         elif msg_info.rc != mqtt.MQTT_ERR_SUCCESS:
-            logging.warning(
+            _LOGGER.warning(
                 f"reason=mqttPublishFail,client={self.client_id},topic={topic},rc={msg_info.rc}"
             )
         return msg_info
@@ -616,7 +618,7 @@ class MqttClient:
             disposition = "held"
         else:
             disposition = "dropped"
-        logging.debug(
+        _LOGGER.debug(
             f"reason=mqttPublishNotConnected,client={self.client_id},"
             f"topic={topic},qos={qos},disposition={disposition}"
         )
@@ -654,7 +656,7 @@ class MqttClient:
     def _note_pending_dropped(self) -> None:
         self._pending_dropped += 1
         if self._pending_dropped == 1 or self._pending_dropped % 100 == 0:
-            logging.warning(
+            _LOGGER.warning(
                 f"reason=mqttPendingOverflow,client={self.client_id},"
                 f"limit={self.pending_limit},dropped={self._pending_dropped}"
             )
@@ -720,7 +722,7 @@ class MqttClient:
                     taken.append((m.topic, m.payload, m.qos, bool(m.retain)))
         except Exception:
             # Raising here would end paho's network loop.
-            logging.warning(f"reason=mqttReclaimFailed,client={self.client_id}", exc_info=True)
+            _LOGGER.warning(f"reason=mqttReclaimFailed,client={self.client_id}", exc_info=True)
             return
         with self._hold_lock:
             stale, self._drop_leftovers = self._drop_leftovers, False
@@ -729,7 +731,7 @@ class MqttClient:
                 self._prepend(taken)
         for count, disposition in ((held, "held"), (len(msgs) - held, "dropped")):
             if count:
-                logging.info(
+                _LOGGER.info(
                     f"reason=mqttLeftoversReclaimed,client={self.client_id},"
                     f"count={count},disposition={disposition}"
                 )
@@ -778,7 +780,7 @@ class MqttClient:
                     # publish() validates before holding, so this is paho
                     # rejecting something unforeseen. Raising here would end
                     # paho's network loop and lose the rest of the hold.
-                    logging.warning(
+                    _LOGGER.warning(
                         f"reason=mqttPublishInvalid,client={self.client_id},topic={topic}",
                         exc_info=True,
                     )
@@ -790,7 +792,7 @@ class MqttClient:
                     # NO_CONN at QoS 1 or 2: paho stored it; the next connect
                     # reclaims it.
                     failed += 1
-                    logging.warning(
+                    _LOGGER.warning(
                         f"reason=mqttPublishFail,client={self.client_id},topic={topic},rc={info.rc}"
                     )
             if unsent:
@@ -798,7 +800,7 @@ class MqttClient:
                 # held since the drop, so it goes back in front of it.
                 with self._hold_lock:
                     self._prepend(unsent)
-            logging.info(
+            _LOGGER.info(
                 f"reason=mqttPendingFlushed,client={self.client_id},"
                 f"count={len(held)},unsent={len(unsent)},failed={failed}"
             )
@@ -827,7 +829,7 @@ class MqttClient:
         holds the message.
         """
         if not hasattr(self, "mqttc"):
-            logging.error(f"reason=mqttPublishFlushNoClient,client={self.client_id},topic={topic}")
+            _LOGGER.error(f"reason=mqttPublishFlushNoClient,client={self.client_id},topic={topic}")
             return False
         # Checked before _pending_lock, as in publish(), so a call from
         # on_disconnect_callback cannot deadlock (on_disconnect clears the flag
@@ -841,20 +843,29 @@ class MqttClient:
             with self._pending_lock:
                 msg_info = self._send(topic, data, qos, retain)
         if msg_info is None:
-            logging.warning(
+            _LOGGER.warning(
                 f"reason=mqttPublishFlushNotConnected,client={self.client_id},topic={topic}"
             )
             return False
         if msg_info.rc != mqtt.MQTT_ERR_SUCCESS:
-            logging.warning(f"reason=mqttPublishFail,client={self.client_id},topic={topic}")
+            _LOGGER.warning(f"reason=mqttPublishFail,client={self.client_id},topic={topic}")
             return False
         try:
             msg_info.wait_for_publish(timeout)
             # paho 1.6.1's wait returns, rather than raises, on a failure set
-            # while waiting; is_published() raises on it in both majors.
-            return bool(msg_info.is_published())
+            # while waiting; is_published() raises on it in both majors. Under
+            # paho 2.x the wait re-checks the result code and raises, so this
+            # arm is reached by the timeout expiring, which is the ordinary
+            # outcome of flushing a large tree under a short bound.
+            if msg_info.is_published():
+                return True
+            _LOGGER.warning(
+                f"reason=mqttPublishFlushUnconfirmed,client={self.client_id},"
+                f"topic={topic},qos={qos}"
+            )
+            return False
         except (RuntimeError, ValueError) as e:
-            logging.warning(
+            _LOGGER.warning(
                 f"reason=mqttPublishFlushTimeout,client={self.client_id},topic={topic},err={e}"
             )
             return False
@@ -886,11 +897,11 @@ class MqttClient:
         ``with_retain``.
         """
         if not hasattr(self, "mqttc"):
-            logging.error(f"reason=mqttSubscribeNoClient,client={self.client_id},sub={sub}")
+            _LOGGER.error(f"reason=mqttSubscribeNoClient,client={self.client_id},sub={sub}")
             return
         for other, (_, other_with_retain) in list(self._sub_delivery.items()):
             if other != sub and (with_retain or other_with_retain) and _filters_overlap(sub, other):
-                logging.warning(
+                _LOGGER.warning(
                     f"reason=mqttSubscribeWithRetainOverlap,client={self.client_id},"
                     f"sub={sub},overlaps={other}"
                 )
@@ -911,17 +922,17 @@ class MqttClient:
         no-op for unknown filters (matches paho's tolerant behavior).
         """
         if not hasattr(self, "mqttc"):
-            logging.error(f"reason=mqttUnsubscribeNoClient,client={self.client_id},sub={sub}")
+            _LOGGER.error(f"reason=mqttUnsubscribeNoClient,client={self.client_id},sub={sub}")
             return False
         if sub not in self.sub_callbacks:
-            logging.debug(f"reason=mqttUnsubscribeUnknownSub,client={self.client_id},sub={sub}")
+            _LOGGER.debug(f"reason=mqttUnsubscribeUnknownSub,client={self.client_id},sub={sub}")
             return False
         del self.sub_callbacks[sub]
         del self._sub_delivery[sub]
         with contextlib.suppress(KeyError):
             del self.sub_matcher[sub]
         self.mqttc.unsubscribe(sub)
-        logging.info(f"reason=mqttUnsubscribed,client={self.client_id},sub={sub}")
+        _LOGGER.info(f"reason=mqttUnsubscribed,client={self.client_id},sub={sub}")
         return True
 
     def _on_connect(
@@ -929,9 +940,9 @@ class MqttClient:
     ):
         # ``properties`` is passed by paho for MQTTv5 only (VERSION1 callbacks).
         if rc != 0:
-            logging.warning(f"reason=mqttBrokerConnectRefused,client={self.client_id},rc={rc}")
+            _LOGGER.warning(f"reason=mqttBrokerConnectRefused,client={self.client_id},rc={rc}")
             return
-        logging.info(f"reason=mqttBrokerConnected,client={self.client_id}")
+        _LOGGER.info(f"reason=mqttBrokerConnected,client={self.client_id}")
 
         # Before the subscriptions and before the caller's callback: whatever
         # was published while disconnected describes state that already exists,
@@ -953,9 +964,9 @@ class MqttClient:
         for sub, (_, qos) in list(self.sub_callbacks.items()):
             result, msg_id = self.mqttc.subscribe(sub, qos)
             if result == mqtt.MQTT_ERR_SUCCESS:
-                logging.info(f"reason=mqttSubscribeSuccess,client={self.client_id},sub={sub}")
+                _LOGGER.info(f"reason=mqttSubscribeSuccess,client={self.client_id},sub={sub}")
             else:
-                logging.warning(f"reason=mqttSubscribeFail,client={self.client_id},sub={sub}")
+                _LOGGER.warning(f"reason=mqttSubscribeFail,client={self.client_id},sub={sub}")
         # Invoke supplied on_connect_callback if provided
         if self.on_connect_callback:
             self.on_connect_callback()
@@ -966,9 +977,9 @@ class MqttClient:
         with self._hold_lock:
             self._link_ready = False
         if self.is_running and rc != mqtt.MQTT_ERR_SUCCESS:
-            logging.warning(f"reason=mqttBrokerConnectionLost,rc={rc},client={self.client_id}")
+            _LOGGER.warning(f"reason=mqttBrokerConnectionLost,rc={rc},client={self.client_id}")
         else:
-            logging.info(f"reason=mqttBrokerDisconnected,client={self.client_id}")
+            _LOGGER.info(f"reason=mqttBrokerDisconnected,client={self.client_id}")
         # Invoke supplied on_disconnect_callback if provided, passing the paho
         # reason code so the caller can distinguish a clean disconnect from a
         # dropped link. Best-effort: this runs on paho's network thread, so a
@@ -977,7 +988,7 @@ class MqttClient:
             try:
                 self.on_disconnect_callback(rc)
             except Exception:
-                logging.warning(
+                _LOGGER.warning(
                     f"reason=onDisconnectCallbackException,client={self.client_id}",
                     exc_info=True,
                 )
@@ -992,14 +1003,14 @@ class MqttClient:
         try:
             sub = self._find_matching_sub(msg.topic)
         except Exception:
-            logging.warning(
+            _LOGGER.warning(
                 f"reason=onMessageFindMatchingSubException,topic={msg.topic}",
                 exc_info=True,
             )
             return
 
         if sub is None:
-            logging.warning(f"reason=onMessageNoMatchingSubscription,topic={msg.topic}")
+            _LOGGER.warning(f"reason=onMessageNoMatchingSubscription,topic={msg.topic}")
             return
 
         try:
@@ -1010,7 +1021,7 @@ class MqttClient:
             else:
                 param(msg.topic, msg.payload, *extra)
         except Exception:
-            logging.warning(
+            _LOGGER.warning(
                 f"reason=onMessageClientCallbackException,topic={msg.topic}",
                 exc_info=True,
             )
