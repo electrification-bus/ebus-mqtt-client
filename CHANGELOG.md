@@ -4,6 +4,8 @@ All notable changes to `ebus-mqtt-client` are recorded here. Format follows [Kee
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-31
+
 ### Changed
 
 - **`start(blocking=True)` no longer runs paho's loop on the calling thread, so callbacks in that mode now run on paho's network thread instead.** This is a breaking behavior change and it is silent: no signature changed and nothing raises, so a consumer whose subscription or connect callback mutated unguarded state, or relied on thread affinity for a file descriptor or UI handle, sees it only as a race. Blocking mode now starts the same background loop thread mode does and parks the calling thread until `stop()`. Non-blocking mode and the asyncio driver are unchanged, and were already the only modes the test suite covered.
