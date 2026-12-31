@@ -1,5 +1,7 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+# >=77 because project.license is the PEP 639 SPDX string below; every
+# earlier setuptools rejects that schema and cannot build this project.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]

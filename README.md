@@ -178,7 +178,7 @@ client.start()
 
 ### Threads and callbacks
 
-Every callback runs on paho's network loop, never on the thread that called `start()`. That holds in all three modes:
+Every callback runs on whichever thread drives paho's network loop, which in both `start()` modes is a thread paho owns rather than the one that called `start()`:
 
 | Mode | Network loop runs on | Your callbacks run on |
 |---|---|---|
@@ -188,7 +188,7 @@ Every callback runs on paho's network loop, never on the thread that called `sta
 
 So a subscription callback, an `on_connect_callback` and a publish from a worker thread are concurrent with each other, and your own state needs its own guarding. The wrapper's hold, flush and subscription bookkeeping are already safe under that.
 
-Two consequences worth knowing. `stop()` releases `start(blocking=True)`, so call it from another thread or a signal handler; calling it from inside a callback works but costs the whole `stop` timeout and logs `reason=mqttStopTimeout`, because the shutdown waits on the thread running the callback. And `wait_until_drained` and `publish_and_flush` cannot succeed from inside a callback, though they are safe there: the acknowledgement they wait for arrives on the very loop they are blocking, so they spend their timeout and return `False`. (`publish_and_flush` from an `on_disconnect_callback` is the exception that returns `False` immediately, by design, rather than waiting.) In driver mode use `await driver.wait_until_drained(...)`, which keeps the wait off the loop.
+Two consequences worth knowing. `stop()` releases `start(blocking=True)`, so call it from another thread or a signal handler; calling it from inside a callback works but costs the whole `stop` timeout and logs `reason=mqttStopTimeout`, because the shutdown waits on the thread running the callback. And neither `wait_until_drained` nor `publish_and_flush` can wait successfully from inside a callback, though both are safe to call there: anything they would wait for arrives on the loop they are blocking, so a call with something outstanding spends its timeout and returns `False`. Both still answer immediately when there is nothing to wait for, so a drain called with an empty queue returns `True` at once. In driver mode use `await driver.wait_until_drained(...)`, which keeps the wait off the loop.
 
 Before 0.10.0, `start(blocking=True)` ran paho's loop on the calling thread and delivered callbacks there; see the changelog.
 

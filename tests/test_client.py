@@ -703,6 +703,45 @@ class TestStartStop:
         assert client.is_running is False
         assert [r for r in caplog.records if "mqttLoopExited" in r.getMessage()]
 
+    def test_a_duplicate_start_on_a_running_client_is_a_no_op(self, mock_paho, caplog):
+        """paho returns INVAL for any loop already running, including this
+        client's own healthy one. Tearing the hold down on that reading would
+        silently drop every later publish on a link that is still up, which is
+        worse than the orphan-loop case the branch was written for."""
+        mock_paho["instance"].loop_start.side_effect = [
+            mqtt.MQTT_ERR_SUCCESS,
+            mqtt.MQTT_ERR_INVAL,
+        ]
+        mock_paho["instance"].is_connected.return_value = True
+        client = MqttClient(client_id="test", endpoint="localhost", port=1883)
+        client.start()
+        client._link_ready = True
+        with caplog.at_level("WARNING"):
+            client.start()
+        assert client.is_running is True, "a duplicate start() disabled the client"
+        assert client._stopped is False
+        assert client._link_ready is True, "the link was marked down while it was up"
+        assert client.publish("a/state", "v", qos=1, retain=True) is not None
+        assert [r for r in caplog.records if "mqttAlreadyStarted" in r.getMessage()]
+
+    def test_a_duplicate_blocking_start_does_not_release_the_first_caller(self, mock_paho):
+        """The same stray call must not unpark a caller sitting in
+        start(blocking=True): its loop is still alive and no stop() has run."""
+        mock_paho["instance"].loop_start.side_effect = [
+            mqtt.MQTT_ERR_SUCCESS,
+            mqtt.MQTT_ERR_INVAL,
+        ]
+        client = MqttClient(client_id="test", endpoint="localhost", port=1883)
+        parked = threading.Thread(target=lambda: client.start(blocking=True), daemon=True)
+        parked.start()
+        assert _wait_for(lambda: client.is_running)
+        client.start()  # the stray duplicate, from somewhere else
+        parked.join(1.0)
+        assert parked.is_alive(), "a duplicate start() released the parked caller"
+        client.stop(timeout=0.5)
+        parked.join(5.0)
+        assert not parked.is_alive()
+
     def test_a_loop_already_running_does_not_park_the_caller(self, mock_paho, caplog):
         """stop()'s bounded shutdown can time out and leave paho's thread alive,
         after which loop_start refuses. Parking forever on that would be worse
