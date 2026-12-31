@@ -11,6 +11,3 @@ build/
 .mypy_cache/
 .ruff_cache/
 .DS_Store
-
-# Broker fixture config and certificates (tests/test_broker.py), removed at exit
-tests/.broker-*/

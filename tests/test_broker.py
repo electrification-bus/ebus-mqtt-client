@@ -21,10 +21,8 @@ Skipped when no ``mosquitto`` binary is found, and the mTLS tests also when no
 to 127.0.0.1 and stops it afterwards.
 """
 
-import atexit
 import contextlib
 import os
-import pathlib
 import shutil
 import socket
 import subprocess
@@ -63,25 +61,6 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-# Where a broker's config and certificates are written. Not the system temp
-# directory: on the GitHub Actions ubuntu-latest image mosquitto exits 3 with
-# "Unable to open config file" for a path under /tmp that the test process can
-# read, so the broker gets a directory beside the tests instead. Removed at the
-# end of the session.
-_CONF_DIR = tempfile.mkdtemp(prefix=".broker-", dir=os.path.dirname(os.path.abspath(__file__)))
-atexit.register(lambda: shutil.rmtree(_CONF_DIR, ignore_errors=True))
-
-
-def _tmp_state() -> str:
-    """How the system temp directory is mounted, for diagnosing a refusal."""
-    out = []
-    for cmd in ("ls -ld /tmp", "mount | grep -E ' /tmp '", "df -h /tmp | tail -1"):
-        with contextlib.suppress(Exception):
-            r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=5)
-            out.append(f"{cmd}: {r.stdout.strip() or '(none)'}")
-    return " | ".join(out)
-
-
 def _why(proc: "subprocess.Popen[str]", conf: str) -> str:
     """What mosquitto said, plus the state a refusal to start usually turns on."""
     with contextlib.suppress(Exception):
@@ -100,7 +79,7 @@ def _why(proc: "subprocess.Popen[str]", conf: str) -> str:
         ).stdout.strip()
     return (
         f"rc={proc.returncode} binary={MOSQUITTO} conf={conf} conf_readable={readable} "
-        f"apparmor={enforced or 'n/a'} stderr={err or '(none)'} tmp=[{_tmp_state()}]"
+        f"apparmor={enforced or 'n/a'} stderr={err or '(none)'}"
     )
 
 
@@ -108,7 +87,7 @@ def _why(proc: "subprocess.Popen[str]", conf: str) -> str:
 def _mosquitto(extra_conf: str = ""):
     """Run mosquitto on a free 127.0.0.1 port for the duration; yield the port."""
     port = _free_port()
-    with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False, dir=_CONF_DIR) as f:
+    with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
         f.write(f"listener {port} 127.0.0.1\nallow_anonymous true\n{extra_conf}")
         conf = f.name
     # stderr is kept, not discarded: without it a broker that refuses to start
@@ -692,17 +671,12 @@ def _openssl(*args, cwd):
 
 
 @pytest.fixture(scope="module")
-def pki():
+def pki(tmp_path_factory):
     """A throwaway CA, a server cert for 127.0.0.1, and a client cert whose key
-    exists both in the clear and encrypted with ``KEY_PASSWORD``.
-
-    Under ``_CONF_DIR`` rather than pytest's ``tmp_path``, because the broker
-    has to read the server certificate and key and pytest's directory is under
-    the system temp directory.
-    """
+    exists both in the clear and encrypted with ``KEY_PASSWORD``."""
     if OPENSSL is None:
         pytest.skip("openssl not installed")
-    d = pathlib.Path(tempfile.mkdtemp(prefix="pki-", dir=_CONF_DIR))
+    d = tmp_path_factory.mktemp("pki")
     _openssl(
         "req",
         "-x509",
