@@ -397,3 +397,41 @@ def test_dir_includes_driver_export():
     import ebus_mqtt_client
 
     assert "AsyncioMqttDriver" in dir(ebus_mqtt_client)
+
+
+@pytest.mark.filterwarnings("ignore:Callback API version 1 is deprecated")
+def test_wait_until_drained_does_not_block_the_event_loop():
+    """The blocking wait belongs in the executor: in driver mode this loop is
+    what reads the acknowledgements off the socket, so running it inline would
+    stall the deliveries it is waiting for.
+
+    A real loop and a real client, not this module's mocks, because the mock
+    loop runs run_in_executor inline and so could not show the difference. The
+    publish lock is held for the duration, which is what a flush stuck in a
+    socket write does, so the drain spends its whole timeout blocked on it.
+    """
+
+    async def scenario():
+        from ebus_mqtt_client import MqttClient
+
+        client = MqttClient(client_id="drain-probe", endpoint="127.0.0.1", port=1883)
+        driver = client.asyncio_driver(loop=asyncio.get_running_loop())
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        task = asyncio.get_running_loop().create_task(ticker())
+        with client._pending_lock:
+            try:
+                drained = await driver.wait_until_drained(timeout=0.3)
+            finally:
+                task.cancel()
+        return drained, ticks
+
+    drained, ticks = asyncio.run(scenario())
+    assert drained is False
+    assert ticks >= 5, f"the loop was blocked: only {ticks} ticks"

@@ -479,7 +479,9 @@ def _proxied_broker(extra_conf: str = ""):
 
 
 def _idle(c: MqttClient) -> bool:
-    return not c.mqttc._out_messages
+    """Nothing outstanding right now. The public one-shot probe rather than a
+    read of paho's private queue, which is what the wrapper is for."""
+    return c.wait_until_drained(timeout=0)
 
 
 def _strand(proxy, publish, withhold):
@@ -820,3 +822,91 @@ def test_mtls_client_refuses_a_server_certificate_from_an_untrusted_ca(mtls_brok
         tls_client_cert=str(pki / "client.crt"),
         tls_client_key=str(pki / "client.key"),
     )
+
+
+# --- The drain barrier -------------------------------------------------------
+
+
+def test_a_retained_tree_clears_completely_in_one_drain(broker):
+    """What the barrier exists for: a consumer retracting a whole tree before
+    shutdown. Against a real broker the clears are acknowledged, so one bounded
+    call replaces a guess at how long the tree takes."""
+    n = 342
+    c = _client(broker)
+    c.start()
+    try:
+        assert _wait(c.is_connected)
+        for i in range(n):
+            c.publish(f"t/tree/{i}", str(i), qos=1, retain=True)
+        assert c.wait_until_drained(timeout=10.0) is True
+        assert _retained(broker, "t/tree/#", settle=1.0) == {
+            f"t/tree/{i}": str(i) for i in range(n)
+        }
+        for i in range(n):
+            c.publish(f"t/tree/{i}", "", qos=1, retain=True)
+        assert c.wait_until_drained(timeout=10.0) is True
+    finally:
+        c.stop()
+    assert _retained(broker, "t/tree/#", settle=1.0) == {}
+
+
+def test_a_drain_with_nothing_outstanding_returns_at_once(broker):
+    c = _client(broker)
+    c.start()
+    try:
+        assert _wait(c.is_connected)
+        started = time.monotonic()
+        assert c.wait_until_drained(timeout=10.0) is True
+        assert time.monotonic() - started < 1.0
+    finally:
+        c.stop()
+
+
+def test_a_drain_probes_without_waiting(broker):
+    """timeout=0 asks rather than waits, which is what the suite's own idle
+    check wants."""
+    c = _client(broker)
+    c.start()
+    try:
+        assert _wait(c.is_connected)
+        assert _wait(lambda: c.wait_until_drained(timeout=0) is True)
+    finally:
+        c.stop()
+
+
+def test_withheld_acks_end_the_drain_at_the_deadline_rather_than_hanging():
+    """A broker that takes the PUBLISH and never acknowledges it: the drain
+    spends its budget and reports what is outstanding, instead of blocking."""
+    with _proxied_broker() as (port, proxy):
+        c = _client(proxy.port)
+        c.start()
+        try:
+            assert _wait(c.is_connected)
+            proxy.conns[-1].stall_down.set()
+            c.publish("t/drain/held", "v", qos=1, retain=True)
+            started = time.monotonic()
+            assert c.wait_until_drained(timeout=1.0) is False
+            elapsed = time.monotonic() - started
+            assert 1.0 <= elapsed < 3.0, elapsed
+        finally:
+            c.stop()
+
+
+def test_a_link_cut_mid_drain_returns_well_inside_the_budget():
+    """A drop means those messages are not landing on this connection, so the
+    drain reports it rather than waiting out a budget that cannot help."""
+    with _proxied_broker() as (port, proxy):
+        c = _client(proxy.port)
+        c.start()
+        try:
+            assert _wait(c.is_connected)
+            conn = proxy.conns[-1]
+            conn.stall_down.set()
+            c.publish("t/drain/cut", "v", qos=1, retain=True)
+            threading.Timer(0.2, conn.close).start()
+            started = time.monotonic()
+            assert c.wait_until_drained(timeout=10.0) is False
+            elapsed = time.monotonic() - started
+            assert elapsed < 5.0, elapsed
+        finally:
+            c.stop()

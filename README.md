@@ -21,6 +21,7 @@ Standalone MQTT client wrapper around [paho-mqtt](https://pypi.org/project/paho-
 - Factory method for dict-based configuration
 - Bounded, broker-independent shutdown: `stop(timeout=...)` returns promptly even against a dead broker
 - Bounded publish flush: `publish_and_flush(...)` lands a final message before a clean disconnect, no fixed sleep
+- Bounded drain: `wait_until_drained(...)` waits for what was already published to be acknowledged, so a caller retracting a whole retained tree before shutdown does not have to guess at a timeout
 - Optional loop-native driving: `AsyncioMqttDriver` runs the network loop on your asyncio event loop instead of a background thread, for hosts that already own a loop
 - Named loggers: records carry `ebus_mqtt_client.client` or `ebus_mqtt_client.asyncio_driver`, so `logging.getLogger("ebus_mqtt_client")` re-levels or filters the package
 
