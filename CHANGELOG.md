@@ -4,6 +4,11 @@ All notable changes to `ebus-mqtt-client` are recorded here. Format follows [Kee
 
 ## [Unreleased]
 
+### Documentation
+
+- README states what `is_running` and `is_connected()` each mean, and that a dropped link leaves the first True and the second False, which is the window the hold covers. Code that gates publishing should read `is_running`: gating on the link closes at the moment the hold exists to keep it open, turning a publish that would have landed on reconnect into one never offered. Neither accessor was documented, and the distinction is load-bearing for at least one downstream publish gate.
+- README notes what the hold's bound costs a consumer that registers no `on_connect_callback`: an evicted retained publish is gone, with `reason=mqttPendingOverflow` as the only signal, so such a consumer should raise `pending_limit` or republish its tree on connect. A consumer whose connect handler already republishes the whole tree recovers from the eviction without noticing it.
+
 ## [0.10.0] - 2026-12-31
 
 ### Changed
