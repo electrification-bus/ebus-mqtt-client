@@ -116,8 +116,17 @@ class FakePaho:
         return info
 
     def _store(self, topic, data, qos, retain, info):
+        # `state` mirrors paho's own field. mqtt_ms_publish is what paho's
+        # reconnect reset leaves a message it will re-PUBLISH; a QoS 2 message
+        # whose PUBREL had gone out keeps mqtt_ms_resend_pubrel instead, which
+        # the reclaim has to treat differently (GH #27).
         self._out_messages[self._mid] = SimpleNamespace(
-            topic=topic, payload=data, qos=qos, retain=retain, info=info
+            topic=topic,
+            payload=data,
+            qos=qos,
+            retain=retain,
+            info=info,
+            state=mqtt.mqtt_ms_publish,
         )
 
     def ack(self, mid=None):
@@ -951,3 +960,76 @@ class TestWaitUntilDrained:
         incomplete = [r for r in caplog.records if "mqttDrainIncomplete" in r.getMessage()]
         assert len(incomplete) == 1
         assert "held=1" in incomplete[0].getMessage()
+
+
+def mark_pubrel_sent(client, state=None):
+    """Put everything paho is holding into the state its reconnect reset leaves
+    a QoS 2 message whose PUBREL had already gone out."""
+    target = mqtt.mqtt_ms_resend_pubrel if state is None else state
+    for m in client._fake._out_messages.values():
+        m.state = target
+
+
+class TestAMessageWhosePubrelWasSentIsNotRepublished:
+    """A QoS 2 publish that got its PUBREC and whose PUBREL went out may already
+    have been released to subscribers, because a broker can apply QoS 2 at
+    PUBREL. Reclaiming it sends a fresh PUBLISH under a new packet id, which is
+    not a retransmission and which no broker can deduplicate, so the event would
+    arrive twice (GH #27)."""
+
+    @pytest.mark.parametrize("state", [mqtt.mqtt_ms_resend_pubrel, mqtt.mqtt_ms_wait_for_pubcomp])
+    def test_a_non_retained_event_is_dropped_rather_than_duplicated(self, client, state):
+        connect(client)
+        leave_in_paho(client, ("a/event", "fired", 2, False))
+        mark_pubrel_sent(client, state)
+        drop_link(client)
+        mark = len(client._fake.published)
+        connect(client)
+        assert payloads(client)[mark:] == [], "the event was published a second time"
+        assert not client._pending
+
+    def test_a_retained_value_is_still_republished(self, client):
+        """Exempt: republishing writes the same payload to the same topic, so a
+        duplicate is free and losing the value is not."""
+        connect(client)
+        leave_in_paho(client, ("a/state", "on", 2, True))
+        mark_pubrel_sent(client)
+        drop_link(client)
+        mark = len(client._fake.published)
+        connect(client)
+        assert payloads(client)[mark:] == ["on"]
+
+    def test_a_message_paho_will_republish_itself_is_unaffected(self, client):
+        """Only the PUBREL-sent states are special. A QoS 2 message the reset
+        put back to mqtt_ms_publish never reached PUBREL, so nothing was
+        delivered and the wrapper still owes it."""
+        connect(client)
+        leave_in_paho(client, ("a/event", "fired", 2, False))
+        drop_link(client)
+        mark = len(client._fake.published)
+        connect(client)
+        assert payloads(client)[mark:] == ["fired"]
+
+    def test_the_drop_is_reported(self, client, caplog):
+        connect(client)
+        leave_in_paho(client, ("a/event", "fired", 2, False))
+        mark_pubrel_sent(client)
+        drop_link(client)
+        with caplog.at_level(logging.INFO):
+            connect(client)
+        reclaimed = [r for r in caplog.records if "mqttLeftoversReclaimed" in r.getMessage()]
+        assert any("disposition=pubrelSent" in r.getMessage() for r in reclaimed), [
+            r.getMessage() for r in reclaimed
+        ]
+
+    def test_a_paho_whose_messages_carry_no_state_reclaims_as_before(self, client):
+        """The state read is tolerant: a paho-like object without the field
+        keeps the pre-0.10.2 behaviour rather than raising."""
+        connect(client)
+        leave_in_paho(client, ("a/event", "fired", 2, False))
+        for m in client._fake._out_messages.values():
+            del m.state
+        drop_link(client)
+        mark = len(client._fake.published)
+        connect(client)
+        assert payloads(client)[mark:] == ["fired"]
