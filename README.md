@@ -111,6 +111,8 @@ Construction registers the broker with `connect_async` and returns; CONNACK does
 
 The hold is flushed on connect, before subscription recovery and before your `on_connect_callback`. The flush publishes on a live link, where paho applies `max_inflight_messages` and queues the excess. What the callback publishes reaches paho after the flush, but a broker may apply a QoS 2 message only when the handshake reaches PUBREL (mosquitto does), so a retained value the callback republishes is guaranteed to win over a flushed value for the same topic only at the same or a higher QoS. The hold is bounded by `client.pending_limit` (default 512 entries, evicting the oldest) so a client that never connects cannot grow without limit; entries left unsent by a flush the link dropped in the middle of widen that bound until the next flush rather than being evicted by it. `stop()` (or the asyncio driver's `stop()`) discards anything still held, and nothing is held from then until the next start.
 
+The bound matters most to a consumer that registers no `on_connect_callback`. A retained publish evicted from the hold is gone: nothing replays it, and the only signal is `reason=mqttPendingOverflow`, reported once and then sampled rather than once per drop. A consumer whose retained tree can exceed `pending_limit` while the link is down should either raise it (it is a plain per-instance attribute) or republish the tree from its own state in an `on_connect_callback`, which is what makes the eviction recoverable rather than permanent.
+
 paho is kept out of this because of what it does with a QoS 1 or 2 publish it refuses: it stores the message and, on CONNACK, replays its whole queue in one burst that ignores `max_inflight_messages` and lands after `on_connect`, so an older value can overwrite the one `on_connect` just published. At QoS 2 the burst can also exceed mosquitto's limit on a client's unacknowledged incoming QoS 2 messages (`max_inflight_messages`, default 20), and for an MQTT 3.1.1 client mosquitto acknowledges the excess and discards it, so retained state ended on whichever value survived ([#20](https://github.com/electrification-bus/ebus-mqtt-client/issues/20)).
 
 paho keeps, and would replay in the same way, the QoS 1 and 2 messages it accepted on a live link and had not finished delivering when the link dropped, and any QoS 1 or 2 publish it refused in the moment between the drop and `on_disconnect`. On the next connect without a session, the wrapper takes these back from paho and puts them in front of the hold, under the rules above: a retained value yields to a newer one held for its topic, events keep their order ahead of newer ones, and a non-retained QoS 0 message is dropped. They are then flushed with the hold ([#21](https://github.com/electrification-bus/ebus-mqtt-client/issues/21)). What paho kept from before `stop()` is dropped instead. When the broker reports a session present, paho resumes its queue as the session requires. The wrapper uses paho's `drop_out_messages()` where paho provides it, and otherwise paho's private out-queue, whose layout is the same across the supported paho range and is pinned by a canary test.
@@ -175,6 +177,19 @@ cfg = {
 client = MqttClient.from_config(cfg, client_id="my-client")
 client.start()
 ```
+
+### Lifecycle and link state
+
+`is_running` and `is_connected()` answer different questions and are not interchangeable:
+
+| | Means | Set by |
+|---|---|---|
+| `is_running` | `start()` has been called and `stop()` has not | `start()`, `stop()`, and the driver's own `start`/`stop` |
+| `is_connected()` | paho currently has a connection | paho, read through on each call |
+
+A dropped link leaves `is_running` True and `is_connected()` False, and that gap is exactly where the hold does its work: a publish issued there is held and flushed on the next connect. Code that gates publishing should therefore read `is_running`, not the link, or it closes the gate at the moment the hold exists to keep it open and turns a publish that would have landed into one never offered.
+
+Nothing in this package writes `is_running` on a disconnect. `_on_disconnect` reads it, to tell an unexpected drop (`reason=mqttBrokerConnectionLost`) from one that `stop()` caused.
 
 ### Threads and callbacks
 
