@@ -45,6 +45,28 @@ DRAIN_POLL_MAX = 0.05
 DRAIN_PEEK_TIMEOUT = 0.05
 
 
+def _pubrel_already_sent(msg: Any) -> bool:
+    """Whether paho had sent PUBREL for this QoS 2 message before the link went.
+
+    paho's reconnect reset marks such a message ``mqtt_ms_resend_pubrel``, and
+    one the reset found already awaiting PUBCOMP keeps
+    ``mqtt_ms_wait_for_pubcomp``. Either way the PUBREL may have reached the
+    broker, and a broker that releases a QoS 2 message at PUBREL (mosquitto
+    does) may already have delivered it.
+
+    The names are module-level in both majors, plain ints in 1.6.1 and an
+    ``IntEnum`` in 2.x; the fallbacks are their 1.6.1 values, so a paho that
+    stops exporting them still compares correctly.
+    """
+    state = getattr(msg, "state", None)
+    if state is None:
+        return False
+    return state in (
+        getattr(mqtt, "mqtt_ms_resend_pubrel", 4),
+        getattr(mqtt, "mqtt_ms_wait_for_pubcomp", 7),
+    )
+
+
 def _validate_publish(topic: Any, data: Any, qos: Any, v5: bool) -> None:
     """Raise what paho's publish() raises for arguments it would reject.
 
@@ -821,12 +843,30 @@ class MqttClient:
         of newer events, and a QoS 0 event is dropped. Leftovers from before
         :meth:`stop` are dropped. Each reclaimed message's info gets
         ``rc == MQTT_ERR_NO_CONN`` and never completes, as for a held publish.
+
+        A non-retained QoS 2 message whose PUBREL paho had already sent is
+        dropped rather than reclaimed, and reported as
+        ``disposition=pubrelSent``: see :func:`_pubrel_already_sent` for why
+        republishing it would deliver the event twice (GH #27).
         """
         try:
             msgs = self._take_paho_leftovers()
             taken = []
+            pubrel_sent = 0
             for m in msgs:
                 m.info.rc = mqtt.MQTT_ERR_NO_CONN
+                if not m.retain and _pubrel_already_sent(m):
+                    # Publishing this again would carry a new packet id, so it
+                    # is not a retransmission and no broker can deduplicate it
+                    # against the first. For a non-retained event that means a
+                    # second delivery, which a consumer cannot tell from a
+                    # fresh one, whereas an event that cannot be retransmitted
+                    # is one the link being down is already allowed to lose.
+                    # A retained value is exempt: republishing it writes the
+                    # same payload to the same topic, so duplication is free
+                    # and losing it is not.
+                    pubrel_sent += 1
+                    continue
                 if m.retain or m.qos > 0:
                     taken.append((m.topic, m.payload, m.qos, bool(m.retain)))
         except Exception:
@@ -838,7 +878,11 @@ class MqttClient:
             held = 0 if stale or self._stopped else len(taken)
             if held:
                 self._prepend(taken)
-        for count, disposition in ((held, "held"), (len(msgs) - held, "dropped")):
+        for count, disposition in (
+            (held, "held"),
+            (len(msgs) - held - pubrel_sent, "dropped"),
+            (pubrel_sent, "pubrelSent"),
+        ):
             if count:
                 _LOGGER.info(
                     f"reason=mqttLeftoversReclaimed,client={self.client_id},"

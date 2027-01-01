@@ -4,6 +4,10 @@ All notable changes to `ebus-mqtt-client` are recorded here. Format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Under MQTT v5, a non-retained QoS 2 event whose PUBREL had already been sent is no longer published a second time on reconnect ([#27](https://github.com/electrification-bus/ebus-mqtt-client/issues/27)). paho's reconnect reset marks such a message `mqtt_ms_resend_pubrel` and would resend only its PUBREL, but the leftover reclaim took it regardless of state and published it afresh under a new packet id. That is not a retransmission, so no broker can deduplicate it against the first, and a broker that releases a QoS 2 message at PUBREL (mosquitto does) delivered the event twice. The reclaim now drops a non-retained message in `mqtt_ms_resend_pubrel` or `mqtt_ms_wait_for_pubcomp` and reports it as `disposition=pubrelSent`. Dropping an event that cannot be retransmitted is what the protocol leaves available; duplicating it is not. A retained value is exempt and is still republished, because writing the same payload to the same topic again is idempotent while losing it is not. MQTT 3.1.1 was never affected: the wrapper uses a clean session there, so paho's own reset re-publishes these messages anyway.
+
 ## [0.10.1] - 2027-01-01
 
 ### Documentation

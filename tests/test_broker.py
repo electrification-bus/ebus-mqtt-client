@@ -372,6 +372,33 @@ def test_with_retain_flag_marks_a_replay_caused_by_an_overlapping_subscription(b
 # connection and then cuts it; the client's reconnect gets a fresh connection.
 
 
+def _parse_types(buf: bytearray) -> list[int]:
+    """Consume complete packets from ``buf``; return their control types.
+
+    The upstream parser reports PUBLISHes, which is enough to see what a client
+    sent. Holding a QoS 2 message in its PUBREL-sent state needs the other
+    direction too: PUBREC has to be let through so paho answers with PUBREL,
+    and PUBCOMP has to be swallowed after it.
+    """
+    out = []
+    while len(buf) >= 2:
+        mult, rem, i = 1, 0, 1
+        while True:
+            if i >= len(buf):
+                return out
+            b = buf[i]
+            rem += (b & 0x7F) * mult
+            mult *= 128
+            i += 1
+            if not b & 0x80:
+                break
+        if len(buf) < i + rem:
+            return out
+        out.append(buf[0] >> 4)
+        del buf[: i + rem]
+    return out
+
+
 def _parse_publishes(buf: bytearray) -> list[tuple[str, int, str]]:
     """Consume complete MQTT 3.1.1 packets from ``buf``; return the PUBLISHes
     as (topic, qos, payload)."""
@@ -405,6 +432,12 @@ class _ProxiedConnection:
         self.stall_up = threading.Event()  # client -> broker
         self.stall_down = threading.Event()  # broker -> client
         self._parse_buf = bytearray()
+        self._down_buf = bytearray()
+        self.down_types: list[int] = []
+        # Called with each downstream control type as it arrives, before the
+        # bytes are forwarded, so a hook can stall the direction from the packet
+        # that precedes the one it wants swallowed.
+        self.on_down = None
         for src, dst, stall, up in (
             (self.c, self.u, self.stall_up, True),
             (self.u, self.c, self.stall_down, False),
@@ -420,6 +453,12 @@ class _ProxiedConnection:
                     self._parse_buf += data
                     for p in _parse_publishes(self._parse_buf):
                         self.proxy.wire.append((self.index, *p))
+                else:
+                    self._down_buf += data
+                    for t in _parse_types(self._down_buf):
+                        self.down_types.append(t)
+                        if self.on_down is not None:
+                            self.on_down(t)
                 dst.sendall(data)
         except OSError:
             pass
@@ -982,3 +1021,80 @@ def test_in_blocking_mode_a_worker_threads_publish_is_written_by_paho(broker):
     # and cleared _thread. That helper holds no wrapper lock (_shutdown_mqttc),
     # so it cannot invert against _pending_lock the way a publish would.
     assert wrote_on.isdisjoint({"worker", "starter"}), wrote_on
+
+
+def _event_counter(port, topic):
+    """A subscriber counting arrivals on one topic. Connected straight to the
+    broker, not through the proxy, so cutting the client's link does not touch
+    it. Returns (list_of_payloads, stop)."""
+    got: list[str] = []
+    sub = mqtt.Client(client_id=f"count-{time.monotonic_ns()}")
+    sub.on_connect = lambda c, *_: c.subscribe(topic, 2)
+    sub.on_message = lambda c, u, m: got.append(m.payload.decode())
+    sub.connect("127.0.0.1", port)
+    sub.loop_start()
+
+    def stop():
+        sub.loop_stop()
+        sub.disconnect()
+
+    return got, stop
+
+
+def test_a_v5_event_whose_pubrel_was_sent_is_delivered_once_not_twice():
+    """Under MQTT v5 the reclaim used to republish a QoS 2 message whose PUBREL
+    had already gone out, under a fresh packet id that no broker can deduplicate
+    against the first, so mosquitto (which releases at PUBREL) delivered the
+    event twice (GH #27).
+
+    Staged by letting PUBREC through, swallowing the PUBCOMP that follows it,
+    then cutting the link, which is the state paho's reconnect reset marks
+    mqtt_ms_resend_pubrel."""
+    topic = "t/v5/event"
+    with _proxied_broker() as (port, proxy):
+        got, stop_counter = _event_counter(port, topic)
+        connects: list = []
+        c = _client(proxy.port, v5=True, on_connect_callback=lambda: connects.append(1))
+        c.start()
+        try:
+            assert _wait(lambda: len(connects) == 1 and c.is_connected())
+            conn = proxy.conns[-1]
+
+            # Stall the broker-to-client direction the moment PUBREC arrives.
+            # The PUBREC itself is still forwarded (the pump stalls from the
+            # next chunk), so paho answers with PUBREL and then never sees the
+            # PUBCOMP that would complete the handshake.
+            def swallow_pubcomp_after_pubrec(packet_type):
+                if packet_type == 5:  # PUBREC
+                    conn.stall_down.set()
+
+            conn.on_down = swallow_pubcomp_after_pubrec
+
+            info = c.publish(topic, "fired", qos=2, retain=False)
+            assert _wait(lambda: 5 in conn.down_types), "no PUBREC came back"
+            # The staging itself, asserted rather than assumed: paho has sent
+            # PUBREL and is waiting for the PUBCOMP the proxy is swallowing.
+            # Without this the test could pass against a message that never got
+            # past PUBLISH, which is not the case under test.
+            assert _wait(lambda: _state_of(c, info.mid) == mqtt.mqtt_ms_wait_for_pubcomp, 5.0), (
+                f"not staged: state={_state_of(c, info.mid)}"
+            )
+            assert not info.is_published()
+            conn.close()
+
+            assert _wait(lambda: len(connects) == 2, 20.0), "never reconnected"
+            assert _wait(lambda: _idle(c), 15.0)
+            time.sleep(1.0)
+        finally:
+            c.stop()
+            stop_counter()
+    assert got == ["fired"], f"delivered {len(got)} times: {got}"
+
+
+def _state_of(client, mid):
+    out, mutex = client._paho_out_queue()
+    if out is None:
+        return None
+    with mutex:
+        m = out.get(mid)
+        return getattr(m, "state", None) if m is not None else None
